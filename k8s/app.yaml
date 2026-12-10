@@ -1,6 +1,7 @@
 # web-wbs-hub 앱 (vSphere Tanzu 워크로드 클러스터, sandbox 네임스페이스)
 # - 이미지 레지스트리 호스트는 공개 저장소라 placeholder(harbor.invalid)로 둔다.
-#   실제 배포 전 사내 Harbor 주소로 바꾼다(docs/tanzu-deploy.md "필요한 결정" 참고).
+#   실제 주소는 소스를 고치지 않고 Argo CD Application의 kustomize.images 오버라이드로 넣는다
+#   (docs/tanzu-deploy.md §3 참고).
 # - 비밀값은 모두 web-wbs-hub-secret(클러스터에만 존재, GitOps 밖)에서 secretKeyRef로 참조한다.
 # - replicas는 1로 고정: SSE 브로드캐스트가 프로세스 메모리 기반이고 uploads PVC가 RWO다.
 apiVersion: v1
@@ -47,7 +48,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: web-wbs-hub-app
-        image: harbor.invalid/ralfkang/web-wbs-hub:v0.1.0
+        image: harbor.invalid/web-wbs-hub:v0.1.0
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -127,7 +128,7 @@ spec:
   ports:
   - port: 3000
     targetPort: 3000
-    # 30504~30506은 다른 앱이 사용 중. 배포 전 클러스터에서 미사용 여부를 다시 확인한다.
-    nodePort: 30507
+    # 배포 전 클러스터에서 미사용 여부를 다시 확인한다.
+    nodePort: 30508
   selector:
     app: web-wbs-hub-app
