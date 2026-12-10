@@ -1,0 +1,3 @@
+# deploy.target — web-wbs-hub 배포 대상 서버
+# 유효값: server1 (Linux) | server2 (macOS) — 호스트 정보는 비공개 인프라 문서 참조
+server2
