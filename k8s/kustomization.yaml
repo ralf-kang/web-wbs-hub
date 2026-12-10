@@ -1,0 +1,15 @@
+# Argo CD가 이 디렉터리를 kustomize 소스로 렌더링한다.
+# - Secret 예시(docs/k8s-secret.example.yaml)는 의도적으로 resources에 넣지 않는다.
+#   (prune+selfHeal 상태에서 placeholder Secret이 실제 Secret을 덮어쓰는 것을 막기 위함)
+# - 이미지 레지스트리 호스트는 공개 저장소라 placeholder(harbor.invalid)다. 실제 주소·태그는
+#   사내 Argo CD Application의 spec.source.kustomize.images로 오버라이드한다. 여기에 넣지 않는다.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- postgres.yaml
+- app.yaml
+images:
+- name: harbor.invalid/web-wbs-hub
+  newTag: v0.1.0
+- name: harbor.invalid/postgres
+  newTag: 17-alpine

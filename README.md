@@ -19,3 +19,7 @@ docker compose up -d --build
 - 접속: `http://<server-host>:3010`
 - 헬스체크: `GET /api/health`
 - 버전 정보: `GET /api/version`
+
+## vSphere Tanzu 배포 (k8s)
+- 매니페스트: `k8s/app.yaml`(앱·uploads PVC·NodePort), `k8s/postgres.yaml`(전용 PostgreSQL), `k8s/kustomization.yaml`(두 파일 묶음·이미지 오버라이드 지점), Secret 키 예시는 `docs/k8s-secret.example.yaml`(값 없음, 동기화 대상 밖)
+- 절차·GitOps(Argo CD)·데이터 이전 계획: [`docs/tanzu-deploy.md`](docs/tanzu-deploy.md)
