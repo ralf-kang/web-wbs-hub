@@ -1,0 +1,133 @@
+# web-wbs-hub 앱 (vSphere Tanzu 워크로드 클러스터, sandbox 네임스페이스)
+# - 이미지 레지스트리 호스트는 공개 저장소라 placeholder(harbor.invalid)로 둔다.
+#   실제 배포 전 사내 Harbor 주소로 바꾼다(docs/tanzu-deploy.md "필요한 결정" 참고).
+# - 비밀값은 모두 web-wbs-hub-secret(클러스터에만 존재, GitOps 밖)에서 secretKeyRef로 참조한다.
+# - replicas는 1로 고정: SSE 브로드캐스트가 프로세스 메모리 기반이고 uploads PVC가 RWO다.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: web-wbs-hub-uploads
+  namespace: sandbox
+spec:
+  accessModes:
+  - ReadWriteOnce
+  storageClassName: tanzu-storage-policy
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-wbs-hub-app
+  namespace: sandbox
+  labels:
+    app: web-wbs-hub-app
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: web-wbs-hub-app
+  template:
+    metadata:
+      labels:
+        app: web-wbs-hub-app
+    spec:
+      imagePullSecrets:
+      - name: harbor-registry-secret
+      securityContext:
+        # Dockerfile의 USER nextjs(uid/gid 1001)와 일치. runAsNonRoot는 숫자 uid가 필요하다.
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: web-wbs-hub-app
+        image: harbor.invalid/ralfkang/web-wbs-hub:v0.1.0
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: TZ
+          value: Asia/Seoul
+        - name: NODE_ENV
+          value: production
+        - name: PORT
+          value: "3000"
+        - name: HOSTNAME
+          value: "0.0.0.0"
+        # NodePort는 HTTP 직접 접속이므로 0. HTTPS 프록시 뒤로 옮기면 1로 바꾼다.
+        - name: COOKIE_SECURE
+          value: "0"
+        - name: UPLOAD_DIR
+          value: /app/uploads
+        - name: APP_VERSION
+          value: v0.1.0
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: DATABASE_URL
+        - name: AUTH_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: AUTH_SECRET
+        - name: ADMIN_EMAIL
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: ADMIN_EMAIL
+        - name: ADMIN_NAME
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: ADMIN_NAME
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: ADMIN_PASSWORD
+        ports:
+        - containerPort: 3000
+        volumeMounts:
+        - name: uploads
+          mountPath: /app/uploads
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: 3000
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /api/health
+            port: 3000
+          initialDelaySeconds: 60
+          periodSeconds: 30
+          failureThreshold: 3
+      volumes:
+      - name: uploads
+        persistentVolumeClaim:
+          claimName: web-wbs-hub-uploads
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-wbs-hub-nodeport
+  namespace: sandbox
+spec:
+  type: NodePort
+  ports:
+  - port: 3000
+    targetPort: 3000
+    # 30504~30506은 다른 앱이 사용 중. 배포 전 클러스터에서 미사용 여부를 다시 확인한다.
+    nodePort: 30507
+  selector:
+    app: web-wbs-hub-app
