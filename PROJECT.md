@@ -7,7 +7,7 @@ status: active
 # web-wbs-hub
 
 ## 한 줄 요약
-정보시스템·정보화 인프라 구축 사업의 엑셀(XLGantt) 기반 WBS를 웹에서 즉시 조회·인라인 수정·코멘트·레퍼런스 첨부·간트 비교할 수 있는 협업 웹서비스 (`.30:3010`)
+정보시스템·정보화 인프라 구축 사업의 엑셀(XLGantt) 기반 WBS를 웹에서 즉시 조회·인라인 수정·코멘트·레퍼런스 첨부·간트 비교할 수 있는 협업 웹서비스
 
 ## 정본 위치
 - `projects/web-wbs-hub/`
@@ -21,4 +21,5 @@ status: active
 - XLGantt 5.0.0 `.xlsm`/`.xlsx` 양식 임포트·익스포트
 
 ## 실행/배포
-- `.30` (`server2`, macOS arm64): `docker compose up -d --build` (외부 `3010` → 내부 `3000`, 전용 `postgres:16-alpine`)
+- 운영: 사내 vSphere Tanzu 쿠버네티스(`k8s/`, Argo CD GitOps) — `docs/tanzu-deploy.md`
+- 로컬: `docker compose up -d --build` (외부 `3010` → 내부 `3000`, 전용 `postgres:16-alpine`)

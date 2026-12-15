@@ -3,7 +3,8 @@
 > 공통 규칙은 상위 워크스페이스 CLAUDE.md 참조. 이 문서는 `web-wbs-hub` 특이사항만 기록한다.
 
 ## 서비스 목적 및 아키텍처
-- **대상 호스트/포트**: `.30` (`server2`, macOS arm64), `3010 → :3000` (Docker Compose, 전용 `postgres:16-alpine` + `wbs-hub-pgdata` + `wbs-hub-uploads`).
+- **운영 배포**: 사내 vSphere Tanzu 쿠버네티스(`k8s/`, Argo CD GitOps) — [`docs/tanzu-deploy.md`](docs/tanzu-deploy.md). 기존 단일 서버 Docker Compose 운영은 종료.
+- **로컬 실행**: Docker Compose `3010 → :3000` (전용 `postgres:16-alpine` + `wbs-hub-pgdata` + `wbs-hub-uploads`).
 - **핵심 도메인**: XLGantt 5.0.0(`.xlsm`/`.xlsx`) 및 일반 엑셀 WBS를 프로젝트 단위로 관리하고, 인라인 편집 · 상위 공정 자동 롤업 · 기준선(Baseline) 지연 비교 · 작업별 스레드 코멘트 · 레퍼런스(링크/파일) 첨부 · 변경 이력(Audit Log) · 실시간 SSE 동기화를 제공한다.
 
 ## 데이터 모델 및 롤업 불변식
