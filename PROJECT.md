@@ -21,4 +21,5 @@ status: active
 - XLGantt 5.0.0 `.xlsm`/`.xlsx` 양식 임포트·익스포트
 
 ## 실행/배포
-- `.30` (`server2`, macOS arm64): `docker compose up -d --build` (외부 `3010` → 내부 `3000`, 전용 `postgres:16-alpine`)
+- 운영: 사내 vSphere Tanzu 쿠버네티스(`k8s/`, Argo CD GitOps) — `docs/tanzu-deploy.md`
+- 로컬: `docker compose up -d --build` (외부 `3010` → 내부 `3000`, 전용 `postgres:16-alpine`)
