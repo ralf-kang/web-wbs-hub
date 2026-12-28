@@ -54,6 +54,16 @@ const cookieOf = (r: AuthResult, name: string) => r.cookies.find((c) => c.name =
 
 before(() => ensureTestAuthSecret())
 beforeEach(() => fake.reset())
+// 429 로그 줄 수집(출력은 그대로 둔다) — 4차 결정 a: 로그도 정규화된 주소를 쓰는지 확인
+const warned: string[] = []
+const realWarn = console.warn.bind(console)
+console.warn = (...args: unknown[]) => {
+  warned.push(args.map(String).join(' '))
+  realWarn(...args)
+}
+beforeEach(() => {
+  warned.length = 0
+})
 
 describe('POST /api/auth/ktl/login — 사번·비밀번호', () => {
   it('성공 → pending 쿠키(5분, Path=/api/auth, httpOnly·Lax, Secure는 COOKIE_SECURE=1일 때만), 세션은 주지 않음', async () => {
@@ -315,11 +325,52 @@ describe('POST /api/auth/login — 이메일·비밀번호(같은 수준의 한�
     await handlePasswordLogin(req({ email: 'nobody@example.com', password: 'x' }, { headers: { [PEER_ADDR_HEADER]: '10.20.30.40' } }), pdeps({ env, hookInstalled: true }))
     assert.equal(fake.sum('login-fail:password:ip:'), 1)
   })
+  it('4차 결정 a: 신뢰 프록시 XFF로 같은 공인 주소의 표기 변형을 돌려 넣어도 IP 버킷 하나로 모여 31번째는 429', async () => {
+    const env = { ...DEV, NODE_ENV: 'production', TRUSTED_PROXY_CIDRS: '10.20.30.40' }
+    const variants = ['8.8.8.8', '::ffff:8.8.8.8', '::ffff:0808:0808', '0:0:0:0:0:ffff:808:808', '::FFFF:808:808', ' 8.8.8.8']
+    const st: number[] = []
+    for (let i = 0; i < 31; i++) {
+      const r = await handlePasswordLogin(req({ email: `v${i}@example.com`, password: 'x' }, { headers: { [PEER_ADDR_HEADER]: '10.20.30.40', 'x-forwarded-for': variants[i % variants.length] } }), pdeps({ env, hookInstalled: true }))
+      st.push(r.status)
+    }
+    assert.deepEqual(st.slice(0, 30), Array(30).fill(401))
+    assert.equal(st[30], 429)
+    assert.ok(warned.some((l) => l.includes('source=trusted-proxy-xff ip=8.8.8.8 ipLimits=on')), warned.join('\n')) // 로그도 같은 정규화 값
+    assert.equal(fake.sum('login-fail:password:ip:8.8.8.8|'), 30)
+    assert.equal(fake.sum('login-fail:password:ip:'), 30) // 변형별 키가 따로 생기지 않는다
+  })
+  it('4차 결정 a: IPv6 전체·압축·대문자 표기도 같은 키', async () => {
+    const env = { ...DEV, NODE_ENV: 'production', TRUSTED_PROXY_CIDRS: '10.20.30.40' }
+    for (const [i, v] of ['2001:DB8::7', '2001:0db8:0000:0000:0000:0000:0000:0007', '2001:db8:0:0:0:0:0:7'].entries()) {
+      await handlePasswordLogin(req({ email: `w${i}@example.com`, password: 'x' }, { headers: { [PEER_ADDR_HEADER]: '10.20.30.40', 'x-forwarded-for': v } }), pdeps({ env, hookInstalled: true }))
+    }
+    assert.equal(fake.sum('login-fail:password:ip:2001:db8::7|'), 3)
+    assert.equal(fake.sum('login-fail:password:ip:'), 3)
+  })
+  it('4차 결정 a: 신뢰 프록시가 해석할 수 없는 값(앞자리 0·범위 초과 옥텟 등)을 보내면 면제가 아니라 프록시 주소 키로 한도(31번째 429)', async () => {
+    const env = { ...DEV, NODE_ENV: 'production', TRUSTED_PROXY_CIDRS: '10.20.30.40' }
+    const bad = ['08.8.8.8', '1.2.3.256', '::ffff:08.8.8.8', 'garbage', '010.0.0.1']
+    const st: number[] = []
+    for (let i = 0; i < 31; i++) {
+      const headers: Record<string, string> = { [PEER_ADDR_HEADER]: '10.20.30.40' }
+      if (i % 2) headers['x-forwarded-for'] = bad[i % bad.length]
+      else headers['x-real-ip'] = bad[i % bad.length]
+      st.push((await handlePasswordLogin(req({ email: `b${i}@example.com`, password: 'x' }, { headers }), pdeps({ env, hookInstalled: true }))).status)
+    }
+    assert.deepEqual(st.slice(0, 30), Array(30).fill(401))
+    assert.equal(st[30], 429)
+    assert.ok(warned.some((l) => l.includes('source=trusted-proxy-badheader ip=10.20.30.40 ipLimits=on')), warned.join('\n'))
+    assert.equal(fake.sum('login-fail:password:ip:10.20.30.40|'), 30)
+    // 대조: 헤더가 아예 없으면(noheader) 프록시 주소(사설) → 면제(위 버킷이 늘지 않음, 401)
+    const r = await handlePasswordLogin(req({ email: 'nohdr@example.com', password: 'x' }, { headers: { [PEER_ADDR_HEADER]: '10.20.30.40' } }), pdeps({ env, hookInstalled: true }))
+    assert.equal(r.status, 401)
+    assert.equal(fake.sum('login-fail:password:ip:10.20.30.40|'), 30)
+  })
   it('429 로그 줄: 판정 주소·방식만 남고 사번·이메일은 남지 않는다', () => {
-    const line = throttleLogLine('throttled', 'password', { ip: '198.51.100.7', source: 'trusted-proxy-xff' })
+    const line = throttleLogLine('throttled', 'password', { ip: '198.51.100.7', source: 'trusted-proxy-xff', ipLimits: true })
     assert.match(line, /^\[auth\] 429 throttled scope=password source=trusted-proxy-xff ip=198\.51\.100\.7 ipLimits=on$/)
-    assert.match(throttleLogLine('busy', 'ktl', { ip: '10.0.0.1', source: 'socket-private' }), /source=socket-private ip=10\.0\.0\.1 ipLimits=off/)
-    assert.match(throttleLogLine('throttled', 'otp', { ip: null, source: 'socket-unknown' }), /source=socket-unknown ip=- ipLimits=off/)
+    assert.match(throttleLogLine('busy', 'ktl', { ip: '10.0.0.1', source: 'socket-private', ipLimits: false }), /source=socket-private ip=10\.0\.0\.1 ipLimits=off/)
+    assert.match(throttleLogLine('throttled', 'otp', { ip: null, source: 'socket-unknown', ipLimits: false }), /source=socket-unknown ip=- ipLimits=off/)
     const src = readFileSync(join(process.cwd(), 'src/lib/auth-handlers.ts'), 'utf8')
     const at = src.indexOf('export function throttleLogLine')
     const body = src.slice(src.indexOf('{', at), src.indexOf('\n}', at))

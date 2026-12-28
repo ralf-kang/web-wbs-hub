@@ -43,15 +43,23 @@ let client: PrismaClient | undefined
 export function getTestPrisma(): PrismaClient {
   if (!TEST_DB_URL) throw new Error('DATABASE_URL_TEST 미설정')
   assertSafeTestDatabaseUrl(TEST_DB_URL, process.env.DATABASE_URL)
-  client ??= new PrismaClient({ datasources: { db: { url: TEST_DB_URL } } })
+  // 커넥션 풀 대기 60초(기본 10초): 부하로 DB가 느릴 때 시험 대상과 무관한 P2024가 섞이지 않게(4차 리뷰 2).
+  client ??= new PrismaClient({ datasources: { db: { url: withParam(TEST_DB_URL, 'pool_timeout=60') } } })
   return client
 }
 
-/** 풀 크기를 정한 별도 클라이언트(앱과 같은 "한 풀을 나눠 쓰는" 조건). */
+function withParam(url: string, param: string): string {
+  return `${url}${url.includes('?') ? '&' : '?'}${param}`
+}
+
+/**
+ * 풀 크기를 정한 별도 클라이언트(앱과 같은 "한 풀을 나눠 쓰는" 조건). pool_timeout은 extra에 없으면 60초
+ * (커넥션 대기 초과 자체를 보는 시험 6은 '&pool_timeout=1'을 넘긴다).
+ */
 export function pooled(limit: number, extra = ''): PrismaClient {
   assertSafeTestDatabaseUrl(TEST_DB_URL!, process.env.DATABASE_URL)
-  const sep = TEST_DB_URL!.includes('?') ? '&' : '?'
-  return new PrismaClient({ datasources: { db: { url: `${TEST_DB_URL}${sep}connection_limit=${limit}${extra}` } } })
+  const timeout = /pool_timeout=/.test(extra) ? '' : '&pool_timeout=60'
+  return new PrismaClient({ datasources: { db: { url: `${withParam(TEST_DB_URL!, `connection_limit=${limit}`)}${extra}${timeout}` } } })
 }
 
 export async function truncateAll(prisma: PrismaClient): Promise<void> {

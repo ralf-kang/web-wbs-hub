@@ -26,6 +26,7 @@ import {
   resolveClientIp,
   trustProxyWarning,
 } from '../src/lib/client-ip'
+import { canonicalIp } from '../src/lib/cidr'
 
 const root = path.resolve(__dirname, '..', '..')
 const PRELOAD = path.join(root, 'scripts/peer-addr-preload.cjs')
@@ -72,6 +73,21 @@ describe('getClientIp — 모드 판정', () => {
     assert.equal(getClientIp(h({ 'x-forwarded-for': '1.1.1.1, 10.0.0.5, 172.18.0.2' }), { ...PROXY, TRUST_PROXY_HOPS: '2' }, true), '10.0.0.5')
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '9.9.9.9' }), PROXY, true), null)
   })
+  it('정규화는 하나(4차 결정 a): normalizeIp = canonicalIp — 표기 변형은 같은 값으로, 잘못된 IPv4는 null', () => {
+    for (const v of ['8.8.8.8', '::ffff:8.8.8.8', '::FFFF:8.8.8.8', '::ffff:0808:0808', '::ffff:808:808', '0:0:0:0:0:ffff:808:808', '0000:0000:0000:0000:0000:ffff:0808:0808', ' 8.8.8.8 ']) {
+      assert.equal(normalizeIp(v), '8.8.8.8', v)
+      assert.equal(canonicalIp(v), '8.8.8.8', v)
+    }
+    for (const v of ['2001:db8::1', '2001:DB8::1', '2001:0db8:0000:0000:0000:0000:0000:0001', '2001:db8:0:0:0:0:0:1', '2001:DB8:0::0:1']) assert.equal(normalizeIp(v), '2001:db8::1', v)
+    assert.equal(normalizeIp('2001:db8:0:0:1:0:0:1'), '2001:db8::1:0:0:1') // 가장 긴(같으면 앞쪽) 0 연속만 ::
+    assert.equal(normalizeIp('2001:db8:1:1:1:1:0:1'), '2001:db8:1:1:1:1:0:1') // 0 하나는 :: 로 줄이지 않음(RFC 5952)
+    assert.equal(normalizeIp('FE80::1'), 'fe80::1')
+    for (const v of ['08.8.8.8', '1.2.3.256', '256.1.1.1', '1.2.3', '1.2.3.4.5', '010.0.0.1', '::ffff:08.8.8.8', '::ffff:1.2.3.256', 'fe80::1%eth0', '1::2::3', 'g::1', '', '   ', 'x'.repeat(60)]) {
+      assert.equal(normalizeIp(v), null, v)
+    }
+    // client-ip에 자체 정규식·정규화가 남아 있지 않다
+    assert.doesNotMatch(read('src/lib/client-ip.ts'), /const IPV4|const IPV6|::ffff:\(/)
+  })
   it('IPv4-mapped IPv6 정규화·형식 검증', () => {
     assert.equal(normalizeIp('::ffff:118.10.20.30'), '118.10.20.30')
     assert.equal(normalizeIp('FE80::1'), 'fe80::1')
@@ -80,10 +96,10 @@ describe('getClientIp — 모드 판정', () => {
     assert.equal(preload.normalizePeerAddr(undefined), '')
   })
   it('판정 방식(source): 사설 소켓은 socket-private(주소는 그대로), 공인은 socket-public, 모르면 socket-unknown', () => {
-    for (const a of ['192.168.0.1', '172.25.0.1', '10.0.0.7', 'fd00::7']) assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: a }), PROD, true), { ip: a, source: 'socket-private' })
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '118.10.20.30' }), PROD, true), { ip: '118.10.20.30', source: 'socket-public' })
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: 'junk' }), PROD, true), { ip: null, source: 'socket-unknown' })
-    assert.deepEqual(resolveClientIp(h({ 'x-forwarded-for': '1.2.3.4' }), PROD, true), { ip: null, source: 'socket-unknown' })
+    for (const a of ['192.168.0.1', '172.25.0.1', '10.0.0.7', 'fd00::7']) assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: a }), PROD, true), { ip: a, source: 'socket-private', ipLimits: false })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '118.10.20.30' }), PROD, true), { ip: '118.10.20.30', source: 'socket-public', ipLimits: true })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: 'junk' }), PROD, true), { ip: null, source: 'socket-unknown', ipLimits: false })
+    assert.deepEqual(resolveClientIp(h({ 'x-forwarded-for': '1.2.3.4' }), PROD, true), { ip: null, source: 'socket-unknown', ipLimits: false })
     // 대역 판정은 ip-class.ts 한 곳 — client-ip.ts에 대역 리터럴 없음
     assert.doesNotMatch(read('src/lib/client-ip.ts'), /192\.168|172\.(1[6-9]|2\d|3[01])\.|exempt/i)
   })
@@ -95,14 +111,14 @@ describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS, 선택) — 소켓 상대가 
     assert.equal(isTrustedProxy('10.42.7.9', PROD), false)
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '198.51.100.7' }), PROD, true), '10.42.7.9')
   })
-  it('소켓 상대가 목록 안: XFF 오른쪽 값 → 없으면 X-Real-IP(trusted-proxy-xff) → 둘 다 없거나 이상하면 프록시 주소로 판정(trusted-proxy-noheader, 사설이라 주소 기준 한도 꺼짐)', () => {
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, true), { ip: '198.51.100.7', source: 'trusted-proxy-xff' })
+  it('소켓 상대가 목록 안: XFF 오른쪽 값 → 없으면 X-Real-IP(trusted-proxy-xff) → 헤더가 없으면 프록시 주소(noheader, 사설이라 한도 꺼짐), 해석할 수 없으면 프록시 주소로 한도 강제(badheader)', () => {
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, true), { ip: '198.51.100.7', source: 'trusted-proxy-xff', ipLimits: true })
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '::ffff:10.42.8.20', 'x-forwarded-for': 'spoof, 198.51.100.9' }), EDGE, true), '198.51.100.9')
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-real-ip': '198.51.100.8' }), EDGE, true), '198.51.100.8')
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9' }), EDGE, true), { ip: '10.42.7.9', source: 'trusted-proxy-noheader' })
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': 'garbage' }), EDGE, true), { ip: '10.42.7.9', source: 'trusted-proxy-noheader' })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9' }), EDGE, true), { ip: '10.42.7.9', source: 'trusted-proxy-noheader', ipLimits: false })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': 'garbage' }), EDGE, true), { ip: '10.42.7.9', source: 'trusted-proxy-badheader', ipLimits: true })
     // 전달 헤더의 사용자 주소가 사설이면(사내 사용자) 그 주소도 주소 기준 한도 꺼짐 — 판정은 ip-class가 다시 한다
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '192.168.10.20' }), EDGE, true), { ip: '192.168.10.20', source: 'trusted-proxy-xff' })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '192.168.10.20' }), EDGE, true), { ip: '192.168.10.20', source: 'trusted-proxy-xff', ipLimits: false })
   })
   it('소켓 상대가 목록 밖(SNAT된 직접 요청이 노드 주소로 보여도): XFF·X-Real-IP 무시', () => {
     for (const peer of ['10.42.7.10', '10.244.0.1', '203.0.113.5']) {
@@ -139,7 +155,7 @@ describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS, 선택) — 소켓 상대가 
 describe('IP를 모를 때: 막지 않고 IP 단위 한도만 건너뛴다(결정 B — 503 fail closed 제거)', () => {
   it('production + preload 없음 + TRUST_PROXY 없음 → IP null, 기동 경고(503 언급 없음)', () => {
     assert.equal(ipSourceMissing(PROD, false), true)
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '1.2.3.4' }), PROD, false), { ip: null, source: 'socket-unknown' })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '1.2.3.4' }), PROD, false), { ip: null, source: 'socket-unknown', ipLimits: false })
     const w = trustProxyWarning(PROD, false) ?? ''
     assert.match(w, /주소 기준 한도\(IP 버킷·IP당 자리·전역 차단\) 없이 동작/)
     assert.doesNotMatch(w, /503/)
@@ -149,7 +165,7 @@ describe('IP를 모를 때: 막지 않고 IP 단위 한도만 건너뛴다(결�
     assert.equal(ipSourceMissing(PROD, true), false)
     assert.equal(ipSourceMissing(PROXY, false), false)
     assert.equal(trustProxyWarning(PROD, true), null)
-    assert.deepEqual(resolveClientIp(h({}), { NODE_ENV: 'development' }, false), { ip: null, source: 'socket-unknown' })
+    assert.deepEqual(resolveClientIp(h({}), { NODE_ENV: 'development' }, false), { ip: null, source: 'socket-unknown', ipLimits: false })
     assert.match(ipSourceNotice(PROD, true) ?? '', /소켓 원격 주소/)
   })
   it('무인증 로그인 처리 3개(사번·OTP·이메일)는 모두 resolveClientIp를 거치고, IP 때문에 503을 내지 않는다', () => {

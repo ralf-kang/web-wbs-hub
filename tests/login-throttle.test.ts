@@ -297,11 +297,32 @@ describe('주소 분류 — 공인 주소에만 주소 기준 한도(3차 결정
     assert.equal(await burst(null, 30), 30)
     assert.equal(await burst('203.0.113.50', 30), 4)
   })
+  it('4차 결정 a: 게이트 IP당 자리 키도 정규화된 주소 — 같은 공인 주소의 표기 변형 5개가 동시에 오면 5번째는 busy', async () => {
+    const g = freshGates()
+    const spellings = ['8.8.8.8', '::ffff:8.8.8.8', '::ffff:0808:0808', '0:0:0:0:0:ffff:808:808', '::FFFF:808:808']
+    let started = 0
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const runs = spellings.map((ip, i) =>
+      attemptLogin(db, { scope: 'ktl', id: `gk-${i}`, ip }, async () => {
+        started++
+        await gate
+        return { outcome: 'ok' as const, value: null }
+      }, { gates: g }))
+    // 자리를 얻은 4개가 업스트림에 들어갈 때까지 기다린 뒤 풀어 준다(5번째는 IP당 상한으로 즉시 busy)
+    for (let t = 0; t < 200 && started < 4; t++) await sleep(5)
+    await sleep(20)
+    assert.equal(started, 4)
+    release()
+    const res = await Promise.all(runs)
+    assert.equal(res.filter((r) => r.kind === 'busy').length, 1)
+    assert.equal(res.filter((r) => r.kind === 'done').length, 4)
+  })
   it('특권 없음: ip-class는 한도·관측 로그·판정 방식 표시에만 쓰인다, 가드·세션·권한은 IP를 보지 않는다', () => {
     const walk = (d: string): string[] => fs.readdirSync(path.join(root, d), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${d}/${e.name}`) : [`${d}/${e.name}`]))
     const src = walk('src').filter((f) => /\.(ts|tsx)$/.test(f))
     const read = (f: string) => fs.readFileSync(path.join(root, f), 'utf8')
-    assert.deepEqual(src.filter((f) => /from '[^']*ip-class'/.test(read(f))).sort(), ['src/lib/auth-handlers.ts', 'src/lib/client-ip.ts', 'src/lib/login-throttle.ts'])
+    assert.deepEqual(src.filter((f) => /from '[^']*ip-class'/.test(read(f))).sort(), ['src/lib/client-ip.ts', 'src/lib/login-throttle.ts'])
     assert.equal(fs.existsSync(path.join(root, 'src/lib/ip-budget.ts')), false) // 헤어핀 5배 제거
     for (const f of ['src/server/auth-guard.ts', 'src/proxy.ts', 'src/lib/permissions.ts', 'src/lib/session.ts', 'src/lib/ktl-user.ts']) {
       assert.doesNotMatch(read(f), /getClientIp|resolveClientIp|ip-class|isPublicIp|x-forwarded-for|peer-addr|192\.168/i, f)

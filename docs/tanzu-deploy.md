@@ -78,6 +78,11 @@
   (공인이면 IP·전역 한도 적용, 사내 사용자처럼 사설이면 끔).
 - **신뢰 프록시가 전달 헤더를 보내지 않으면 프록시 주소 자체로 판정한다.** tls-edge 주소는 사설이므로 주소 기준 한도는 꺼지고 사번·이메일 한도만 남는다
   (로그 `source=trusted-proxy-noheader`).
+- **신뢰 프록시가 전달 헤더를 보냈는데 값을 해석할 수 없으면**(`08.8.8.8`, `1.2.3.256`, 쓰레기 값 등) 면제하지 않는다: 프록시 주소를 키로
+  IP 버킷·IP당 자리·전역 차단을 **켠다**(로그 `source=trusted-proxy-badheader ipLimits=on`, 4차 결정 a). XFF를 덮어쓰는 tls-edge에서는 생기지 않는 경로다.
+- **주소 정규화는 하나**(`src/lib/cidr.ts` `canonicalIp`, 4차 결정 a): IPv4-mapped 표기(`::ffff:8.8.8.8`, `::ffff:0808:0808`, `0:0:0:0:0:ffff:808:808`)는
+  IPv4(`8.8.8.8`)로, IPv6는 소문자 압축 표기(`2001:DB8:0:0:0:0:0:1` → `2001:db8::1`)로 바꾼 뒤 공인 판정·IP 버킷 키·게이트 키·로그에 같은 값을 쓴다.
+  앞자리 0(`08.8.8.8`)·범위를 넘는 옥텟(`1.2.3.256`)은 주소로 보지 않는다.
 - 값은 **tls-edge 주소를 하나씩 `/32`(IPv6는 `/128`)로만** 넣는다(쉼표 구분). 대역 값은 동작은 하지만 기동 시 경고 로그를 남긴다.
   IPv4 /8·IPv6 /32보다 넓은 값, IPv4-mapped 범위(`::ffff:0:0/96`) 전체를 덮는 IPv6 표기(`::/32` 등), 잘못된 값은 무시하고 경고한다.
   노드·Pod 대역을 넣으면 안 된다 — http(`:30508`) 직접 요청도 SNAT로 그 대역에서 온 것처럼 보여 XFF로 공인 주소를 사칭할 수 있다.
@@ -93,7 +98,7 @@
 ```
 `kind`는 `throttled`(한도 초과)·`busy`(동시 처리 혼잡), `scope`는 `ktl`·`otp`·`password`, `source`는 판정 방식이다:
 `socket-public`·`socket-private`(소켓 주소, 전달 헤더 무시) · `socket-unknown`(주소 모름) · `trusted-proxy-xff`(신뢰 프록시의 전달 헤더 값) ·
-`trusted-proxy-noheader`(신뢰 프록시인데 헤더 없음 → 프록시 주소). `ipLimits=on`이면 그 주소에 IP·전역 한도가 걸린다.
+`trusted-proxy-noheader`(신뢰 프록시인데 헤더 없음 → 프록시 주소, 한도 꺼짐) · `trusted-proxy-badheader`(헤더 값을 해석할 수 없음 → 프록시 주소, 한도 켬). `ipLimits=on`이면 그 주소에 IP·전역 한도가 걸린다.
 (`TRUST_PROXY=1` 모드 전용 `proxy-xff`·`proxy-noheader`도 있으나 이 배치에서는 켜지 않는다.)
 
 ### 두 입구와 쿠키(결정 C·D)
@@ -265,6 +270,8 @@ Argo CD는 `k8s/`를 prune+selfHeal로 동기화한다. placeholder 값이 든 S
   COMMIT;
   ```
   새 이미지로 다시 올린 뒤에는 `UPDATE "User" SET "passwordHash" = NULL WHERE "passwordHash" = '!ktl-only';`로 되돌린다.
+- **ADMIN 승격과 기존 세션**: 이미 로그인한 사용자를 ADMIN으로 승격하면 기존 세션이 만료(7일) 때까지 관리자 권한으로 유효하다.
+  권한을 요청마다 DB에서 읽는 설계의 귀결이다. 후속 후보: 승격 시 세션 무효화(`docs/login-throttle-ops.md` §7).
 - replicas 1 고정: SSE 브로드캐스트가 프로세스 메모리 기반이고 uploads PVC가 ReadWriteOnce다.
 - 오프라인 기동: 클러스터의 일반 인터넷 egress는 기대하지 않는다(그룹웨어 203.243.174.57:443 TCP 연결은 2026-12-28 확인됨, DNS는 안 됨 — 결정 A). 이미지에 Prisma schema/query engine이 포함돼 있어
   `prisma db push`가 외부 다운로드 없이 동작한다.

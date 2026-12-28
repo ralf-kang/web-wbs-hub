@@ -26,7 +26,6 @@ import {
 } from './auth-messages'
 import { peerAddrHookInstalled, resolveClientIp, type ClientIpInfo } from './client-ip'
 import { normalizeEmail } from './email'
-import { isPublicIp } from './ip-class'
 import { verifyCredentials as ktlVerifyCredentials, verifyOtp as ktlVerifyOtp, type UpstreamResult } from './ktl'
 import { PENDING_COOKIE, PENDING_COOKIE_PATH, PENDING_TTL_SECONDS, matchPendingLoginId, signPendingToken } from './ktl-pending'
 import { normalizeEmployeeNo, type ResolveKtlUserResult } from './ktl-user'
@@ -118,7 +117,7 @@ function ipOf(req: AuthRequest, deps: AuthDeps): ClientIpInfo {
  * 사번·이메일·비밀번호·OTP·토큰은 넣지 않는다.
  */
 export function throttleLogLine(kind: 'busy' | 'throttled', scope: LoginScope, info: ClientIpInfo): string {
-  return `[auth] 429 ${kind} scope=${scope} source=${info.source} ip=${info.ip ?? '-'} ipLimits=${isPublicIp(info.ip) ? 'on' : 'off'}`
+  return `[auth] 429 ${kind} scope=${scope} source=${info.source} ip=${info.ip ?? '-'} ipLimits=${info.ipLimits ? 'on' : 'off'}`
 }
 
 function throttleResult(kind: 'busy' | 'throttled', scope: LoginScope, info: ClientIpInfo, cookies: CookieSpec[] = []): AuthResult {
@@ -148,7 +147,7 @@ export async function handleKtlLogin(req: AuthRequest, deps: AuthDeps): Promise<
   const verify = deps.verifyCredentials ?? ktlVerifyCredentials
   try {
     // 예약(원자적 증가) 후 그룹웨어 호출 — 막힌 요청·동시에 쏜 초과 요청은 그룹웨어에 닿지 않는다.
-    const attempt = await attemptLogin(deps.db, { scope: 'ktl', id: body.data.loginId, ip: info.ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'ktl', id: body.data.loginId, ip: info.ip, ipLimits: info.ipLimits }, async () => {
       const r = await verify(body.data.loginId, body.data.password)
       return { outcome: r.ok ? ('ok' as const) : r.kind, value: r }
     }, { gates: deps.gates ?? LOGIN_GATES })
@@ -189,7 +188,7 @@ export async function handleKtlOtp(req: AuthRequest, deps: AuthDeps): Promise<Au
 
   const verify = deps.verifyOtp ?? ktlVerifyOtp
   try {
-    const attempt = await attemptLogin(deps.db, { scope: 'otp', id: pendingId, ip: info.ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'otp', id: pendingId, ip: info.ip, ipLimits: info.ipLimits }, async () => {
       const r = await verify(pendingId, body.data.otp)
       return { outcome: r.ok ? ('ok' as const) : r.kind, value: r }
     }, { gates: deps.gates ?? LOGIN_GATES })
@@ -269,7 +268,7 @@ export async function handlePasswordLogin(req: AuthRequest, deps: AuthDeps): Pro
   const adminKey = adminEmailKey(env)
   const rule = adminKey !== null && email === adminKey ? PASSWORD_ADMIN_RULE : LOGIN_THROTTLE.password
   try {
-    const attempt = await attemptLogin(deps.db, { scope: 'password', id: email, ip: info.ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'password', id: email, ip: info.ip, ipLimits: info.ipLimits }, async () => {
       // 사용자 조회도 로그인 경로의 DB 작업 — DB 게이트 안에서(버리지 않고 줄 맨 앞, 동시 DB 작업 상한 유지).
       const user = await gates.db.runPriority(() => find(email))
       // 없는 계정·비밀번호 없는 계정(KTL 전용)·비활성 계정·사번 연결 계정(관리자 예외 제외)·틀린 비밀번호를

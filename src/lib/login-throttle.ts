@@ -25,6 +25,7 @@
 import type { PrismaClient } from '@prisma/client'
 import { ConcurrencyGate, type GateOptions } from './login-gate'
 import { isPublicIp } from './ip-class'
+import { canonicalIp } from './cidr'
 import { consumeRateLimit, decrementBucket, incrementBucket, maybeCleanup, peekBucket } from './rate-limit'
 import { dbClock, shortLockTimeout, tryAdvisoryXactLock } from './locks'
 
@@ -204,7 +205,7 @@ async function reserveOnce(db: PrismaClient, scope: LoginScope, id: string, ip: 
       throw e
     }
     return { kind: 'reserved', reservation: { scope, ip, rule, fail, unreach, now } } as const
-  }, TX_OPTIONS)
+  }, throttleHooks.txOptions)
 }
 
 async function reserve(db: PrismaClient, scope: LoginScope, id: string, ip: string | null, rule: Rule, gate: ConcurrencyGate): Promise<ReserveResult> {
@@ -238,6 +239,11 @@ export const throttleHooks = {
   countWide: (db: PrismaClient, k: { key: string; windowSec: number }) => incrementBucket(db, k.key, k.windowSec, new Date()),
   /** 식별자 버킷 환불. 실패를 주입하는 시험용. */
   refund: (db: PrismaClient, k: { key: string; windowSec: number }, now: Date) => decrementBucket(db, k.key, k.windowSec, now),
+  /**
+   * 예약 트랜잭션 옵션(운영값 TX_OPTIONS). 통합 시험이 '느린 DB에서도 판정이 같은가'를 볼 때만 늘린다
+   * (대기 한도 자체를 보는 시험은 운영값 그대로). 운영 코드에서는 바꾸지 않는다.
+   */
+  txOptions: { ...TX_OPTIONS } as { maxWait: number; timeout: number },
 }
 
 /**
@@ -274,7 +280,13 @@ export interface AttemptOptions {
  */
 export async function attemptLogin<T>(
   db: PrismaClient,
-  input: { scope: LoginScope; id: string; ip: string | null },
+  input: {
+    scope: LoginScope
+    id: string
+    ip: string | null
+    /** 주소 기준 한도를 켤지(client-ip ClientIpInfo.ipLimits). 생략하면 정규화한 주소가 공인일 때만. */
+    ipLimits?: boolean
+  },
   upstream: () => Promise<{ outcome: UpstreamOutcome; value: T }>,
   opts: AttemptOptions = {},
 ): Promise<LoginAttemptResult<T>> {
@@ -282,7 +294,9 @@ export async function attemptLogin<T>(
   // 주소 기준 한도(IP 버킷·게이트 IP당 자리·전역 차단)는 **공인 주소일 때만** 켠다(src/lib/ip-class.ts — 기본 설정만으로 안전).
   // 사설·클러스터 대역·주소 불명이면 null: IP 버킷·IP당 자리 없음, 전역은 관찰용 계수만. 식별자 한도·게이트 전체 자리는 그대로.
   // input.ip는 src/lib/client-ip.ts가 판정한 접속자 주소(신뢰 프록시면 전달 헤더의 사용자 주소, 헤더가 없으면 프록시 주소).
-  const ip = isPublicIp(input.ip) ? input.ip : null
+  // 정규화는 canonicalIp 하나(4차 결정 a) — 같은 주소의 표기 변형이 서로 다른 버킷·게이트 키가 되지 않게 여기서도 한 번 더 맞춘다.
+  const addr = canonicalIp(input.ip)
+  const ip = addr && (input.ipLimits ?? isPublicIp(addr)) ? addr : null
   const rule = opts.rule ?? LOGIN_THROTTLE[scope]
   const gates = opts.gates ?? LOGIN_GATES
   const g = await gates.upstream.run(ip, async (): Promise<LoginAttemptResult<T>> => {

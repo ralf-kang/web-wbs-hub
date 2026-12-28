@@ -147,15 +147,44 @@ export function cachedCidrList(): (raw: string | undefined) => CidrList {
   }
 }
 
+/** 16바이트 → RFC 5952 표기(소문자, 각 그룹 앞자리 0 제거, 가장 긴 0 그룹 연속(2개 이상, 같으면 앞쪽)을 `::`로). */
+function formatIpv6(bytes: number[]): string {
+  const g: number[] = []
+  for (let i = 0; i < 16; i += 2) g.push((bytes[i] << 8) | bytes[i + 1])
+  let bestAt = -1
+  let bestLen = 0
+  for (let i = 0; i < 8; ) {
+    if (g[i] !== 0) {
+      i++
+      continue
+    }
+    let j = i
+    while (j < 8 && g[j] === 0) j++
+    if (j - i > bestLen) {
+      bestAt = i
+      bestLen = j - i
+    }
+    i = j
+  }
+  const hex = g.map((v) => v.toString(16))
+  if (bestLen < 2) return hex.join(':')
+  return `${hex.slice(0, bestAt).join(':')}::${hex.slice(bestAt + bestLen).join(':')}`
+}
+
 /**
- * 주소 정규화: IPv4는 그대로, IPv4-mapped IPv6(`::ffff:a.b.c.d`, `::ffff:0a00:1`, 전체 표기 포함)는 IPv4로, 그 밖 IPv6는 소문자.
- * IP가 아니면 null.
+ * 주소 정규화 — **이 저장소의 유일한 IP 정규화 함수**(2026-12-28 4차 결정 a). 접속자 주소 판정(client-ip normalizeIp)·공인 판정(ip-class)·
+ * IP 버킷 키·게이트 키·429 로그가 모두 이 결과를 쓴다 → 같은 주소의 표기 변형이 서로 다른 키가 되지 않는다.
+ *  - IPv4: Node `isIPv4` 기준(점 4개·각 0~255·앞자리 0 금지 — `08.8.8.8`, `1.2.3.256`은 null). 통과하면 그대로.
+ *  - IPv4-mapped IPv6(`::ffff:8.8.8.8`, `::ffff:0808:0808`, `0:0:0:0:0:ffff:808:808` 등) → IPv4(`8.8.8.8`).
+ *  - 그 밖 IPv6 → RFC 5952 소문자 압축 표기(`2001:DB8:0:0:0:0:0:1` → `2001:db8::1`). 존 ID(`%eth0`)는 null.
+ *  - IP가 아니면(빈 값·45자 초과 포함) null.
  */
 export function canonicalIp(ip: string | null | undefined): string | null {
   if (!ip) return null
   const a = ip.trim()
+  if (!a || a.length > 45) return null
   if (isIPv4(a)) return a
   const bytes = ipv6Bytes(a)
   if (!bytes) return null
-  return mappedToV4(bytes) ?? a.toLowerCase()
+  return mappedToV4(bytes) ?? formatIpv6(bytes)
 }

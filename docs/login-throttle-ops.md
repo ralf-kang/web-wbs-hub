@@ -156,6 +156,16 @@ SQL
 - 원본의 헤어핀 NAT `192.168.0.1` 5배 규칙은 지웠다(사설 대역이라 원래부터 IP 한도를 받지 않음).
 - 전달 헤더(`X-Forwarded-For` 오른쪽 값, 없으면 `X-Real-IP`)는 **소켓 상대가 `TRUSTED_PROXY_CIDRS`(선택, tls-edge 주소 하나씩 `/32`·IPv6 `/128`)일 때만** 쓰고
   그 사용자 주소로 위 판정을 다시 한다. **신뢰 프록시가 전달 헤더를 보내지 않으면 프록시 주소 자체로 판정**한다(사설이므로 주소 기준 한도 꺼짐).
+  헤더를 보냈는데 값을 해석할 수 없으면 프록시 주소를 키로 주소 기준 한도를 **켠다**(`trusted-proxy-badheader` — 해석 불가 값으로 면제를 얻지 못하게).
+- **주소 정규화는 하나**(`src/lib/cidr.ts` `canonicalIp`, 4차 결정 a): IPv4-mapped 표기(`::ffff:8.8.8.8`, `::ffff:0808:0808`, `0:0:0:0:0:ffff:808:808`)는
+  IPv4(`8.8.8.8`)로, IPv6는 소문자 압축 표기(`2001:DB8:0:0:0:0:0:1` → `2001:db8::1`)로 바꾼 뒤 공인 판정·IP 버킷 키·게이트 키·로그에 같은 값을 쓴다.
+  앞자리 0(`08.8.8.8`)·범위를 넘는 옥텟(`1.2.3.256`)은 주소로 보지 않는다.
   설정 전 tls-edge가 XFF를 덮어쓰는지 확인하는 방법: `docs/tanzu-deploy.md` §1 '클라이언트 주소'.
-- 관측: 429마다 서버 로그 `[auth] 429 <throttled|busy> scope=<ktl|otp|password> source=<socket-public|socket-private|socket-unknown|trusted-proxy-xff|trusted-proxy-noheader> ip=<주소|-> ipLimits=<on|off>`
+- 관측: 429마다 서버 로그 `[auth] 429 <throttled|busy> scope=<ktl|otp|password> source=<socket-public|socket-private|socket-unknown|trusted-proxy-xff|trusted-proxy-noheader|trusted-proxy-badheader> ip=<주소|-> ipLimits=<on|off>`
   (사번·이메일·비밀값 없음. `TRUST_PROXY=1` 모드에서는 `source=proxy-xff|proxy-noheader` — 이 배치에서는 켜지 않는다). http·https 접속 주소 관측 절차(틀린 이메일 로그인 1회씩 → `rate_limit_buckets`의 IP 키 유무): `docs/tanzu-deploy.md` §2.
+
+## 7. 알려진 한계
+
+- **승격 뒤 기존 세션**: 이미 로그인한 사용자를 ADMIN으로 승격하면, 그 사용자의 기존 세션이 만료(7일) 때까지 관리자 권한으로 유효하다.
+  권한을 요청마다 DB에서 읽는 설계(세션 쿠키에는 uid만)의 귀결이다 — 승격 즉시 그 세션으로 관리자 기능이 열린다. 후속 후보: 승격 시 그 사용자의 세션 무효화.
+  임직원 로그인의 계정 연결은 세션 발급 직전에 USER·활성 조건을 원자적으로 확인하지만(`src/lib/ktl-user.ts`, 4차 결정 b), 그 뒤의 승격은 막지 않는다.

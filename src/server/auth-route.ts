@@ -28,7 +28,7 @@ const USER_SELECT = { id: true, isActive: true, employeeNo: true, email: true, s
 const ktlUserDb: KtlUserDb = {
   user: {
     findUnique: (args) => prisma.user.findUnique({ where: args.where, select: USER_SELECT }),
-    update: (args) => prisma.user.update({ where: args.where, data: args.data, select: USER_SELECT }),
+    updateMany: (args) => prisma.user.updateMany({ where: args.where, data: args.data }),
     create: (args) => prisma.user.create({ data: args.data, select: USER_SELECT }),
   },
 }

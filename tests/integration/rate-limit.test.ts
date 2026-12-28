@@ -7,6 +7,13 @@ import { PrismaClient } from '@prisma/client'
 import { cleanupStaleRows, consumeRateLimit, incrementBucket, peekBucket } from '../../src/lib/rate-limit'
 import { TEST_DB_URL, getTestPrisma, prepareTestDb, skipReason, truncateAll } from './db'
 
+/** 모두 끝난 뒤 하나라도 실패면 첫 실패를 던진다(실패 판정은 그대로, 남은 호출이 다음 시험으로 새지 않게). */
+function settledOrThrow<T>(rs: PromiseSettledResult<T>[]): T[] {
+  const bad = rs.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (bad) throw bad.reason
+  return rs.map((r) => (r as PromiseFulfilledResult<T>).value)
+}
+
 describe('RateLimitBucket (통합)', { skip: skipReason }, () => {
   const prisma = () => getTestPrisma()
   before(() => prepareTestDb())
@@ -17,7 +24,8 @@ describe('RateLimitBucket (통합)', { skip: skipReason }, () => {
     const N = 60
     const limit = 17
     const now = new Date('2026-10-06T10:15:00.000Z')
-    const results = await Promise.all(Array.from({ length: N }, () => consumeRateLimit(prisma(), 'k:ip:1.2.3.4', { limit, windowSec: 3600, now })))
+    // allSettled: 하나가 실패해도 나머지가 끝난 뒤 판정한다(Promise.all은 먼저 거부되어, 남은 호출이 다음 시험의 TRUNCATE 뒤에 행을 만들 수 있었다 — 4차 리뷰 2)
+    const results = settledOrThrow(await Promise.allSettled(Array.from({ length: N }, () => consumeRateLimit(prisma(), 'k:ip:1.2.3.4', { limit, windowSec: 3600, now }))))
     assert.equal(results.filter((r) => r.allowed).length, limit)
     assert.deepEqual(results.map((r) => r.count).sort((a, b) => a - b), Array.from({ length: N }, (_, i) => i + 1))
     const rows = await prisma().rateLimitBucket.findMany({ where: { key: 'k:ip:1.2.3.4' } })
@@ -27,7 +35,7 @@ describe('RateLimitBucket (통합)', { skip: skipReason }, () => {
 
   it('첫 호출이 동시에 몰려도 P2002 없이 행 1개', async () => {
     const now = new Date('2026-10-06T10:15:00.000Z')
-    const counts = await Promise.all(Array.from({ length: 30 }, () => incrementBucket(prisma(), 'first', 86400, now)))
+    const counts = settledOrThrow(await Promise.allSettled(Array.from({ length: 30 }, () => incrementBucket(prisma(), 'first', 86400, now))))
     assert.equal(new Set(counts).size, 30)
     assert.equal(await prisma().rateLimitBucket.count(), 1)
   })

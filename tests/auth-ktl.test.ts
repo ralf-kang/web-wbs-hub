@@ -27,6 +27,7 @@ import {
   isKtlReservedEmail,
   normalizeEmployeeNo,
   resolveKtlUser,
+  type KtlClaimWhere,
   type KtlUserDb,
   type KtlUserRow,
 } from '../src/lib/ktl-user'
@@ -272,7 +273,8 @@ describe('그룹웨어 연결 실패 원인 분류(결정 F, src/lib/ktl-diag.ts
 // ── 계정 연결(resolveKtlUser) — 중복 계정이 생기지 않음을 증명 ─────────────────────────
 type Row = KtlUserRow & { name: string; passwordHash: string | null }
 
-function fakeUsers(initial: Partial<Row>[] = [], opts: { raceOnCreate?: boolean } = {}) {
+function fakeUsers(initial: Partial<Row>[] = [], opts: { raceOnCreate?: boolean; beforeClaim?: (users: Row[]) => void; claimZero?: number; claims?: KtlClaimWhere[] } = {}) {
+  let zero = opts.claimZero ?? 0
   const users: Row[] = initial.map((u, i) => ({ id: `e${i + 1}`, isActive: true, employeeNo: null, email: '', name: '', passwordHash: 'h', systemRole: 'USER', ...u }))
   let raced = false
   const pick = (u: Row): KtlUserRow => ({ id: u.id, isActive: u.isActive, employeeNo: u.employeeNo, email: u.email, systemRole: u.systemRole })
@@ -282,14 +284,27 @@ function fakeUsers(initial: Partial<Row>[] = [], opts: { raceOnCreate?: boolean 
   const db: KtlUserDb = {
     user: {
       findUnique: async ({ where }) => {
-        const u = 'employeeNo' in where ? users.find((x) => x.employeeNo === where.employeeNo) : users.find((x) => x.email === where.email)
+        const u =
+          'employeeNo' in where ? users.find((x) => x.employeeNo === where.employeeNo)
+          : 'email' in where ? users.find((x) => x.email === where.email)
+          : users.find((x) => x.id === where.id)
         return u ? pick(u) : null
       },
-      update: async ({ where, data }) => {
-        const u = users.find((x) => x.id === where.id)!
-        unique('employeeNo', data.employeeNo, u.id)
-        u.employeeNo = data.employeeNo
-        return pick(u)
+      // 조건부 연결(4차 결정 b): 조건(사번 null|같은 사번·USER·활성·ADMIN_EMAIL 아님)이 맞는 행만 쓰고 count를 돌려준다.
+      updateMany: async ({ where, data }) => {
+        opts.beforeClaim?.(users) // 조회 뒤 승격·비활성화 끼워 넣기
+        opts.claims?.push(where)
+        if (zero > 0) {
+          zero--
+          return { count: 0 } // 조건이 맞아도 0건(경쟁 흉내)
+        }
+        const u = users.find((x) => x.id === where.id)
+        const ok = !!u && (u.employeeNo === null || u.employeeNo === where.OR[1].employeeNo) && u.systemRole === where.systemRole && u.isActive === where.isActive &&
+          !(where.NOT && u.email === where.NOT.email) // 실제 SQL과 같은 정확 비교(email <> $n)
+        if (!ok) return { count: 0 }
+        unique('employeeNo', data.employeeNo, u!.id)
+        u!.employeeNo = data.employeeNo
+        return { count: 1 }
       },
       create: async ({ data }) => {
         // 동시 첫 로그인 흉내: 다른 요청이 먼저 같은 사번 계정을 만든 직후에 이 create가 도착한다.
@@ -337,6 +352,55 @@ describe('resolveKtlUser — 관리자 계정 보호(3차 결정 7)', () => {
     assert.equal(isKtlProtectedAccount({ email: 'A@X.com', systemRole: 'USER' }, 'a@x.com'), true)
     assert.equal(isKtlProtectedAccount({ email: 'a@x.com', systemRole: 'USER' }, ''), false)
     assert.equal(isKtlProtectedAccount({ email: 'a@x.com', systemRole: 'USER' }, null), false)
+  })
+})
+
+describe('resolveKtlUser — 조건부 연결·세션 직전 원자적 확인(4차 결정 b)', () => {
+  const promote = (users: Row[]) => { users[0].systemRole = 'ADMIN' }
+  it('조건부 쓰기의 where: id·사번 null|같은 사번·USER·활성·ADMIN_EMAIL 아님', async () => {
+    const claims: KtlClaimWhere[] = []
+    const { db } = fakeUsers([{ email: '20300001@ktl.re.kr' }], { claims })
+    assert.deepEqual(await resolveKtlUser(db, '20300001', { adminEmail: ' Root@Example.com ' }), { kind: 'session', userId: 'e1', created: false })
+    assert.deepEqual(claims[0], { id: 'e1', OR: [{ employeeNo: null }, { employeeNo: '20300001' }], systemRole: 'USER', isActive: true, NOT: { email: 'root@example.com' } })
+    // 사번으로 이미 연결된 계정도 세션 직전에 같은 조건으로 확인한다
+    assert.deepEqual(await resolveKtlUser(db, '20300001'), { kind: 'session', userId: 'e1', created: false })
+    assert.equal(claims.length, 2)
+    assert.equal(claims[1].NOT, undefined)
+  })
+  it('ADMIN_EMAIL 제외는 정확 비교 — _·%가 든 주소가 다른 일반 계정을 막지 않는다(4차 리뷰 1)', async () => {
+    const { db, users } = fakeUsers([{ email: 'a1b2@ktl.re.kr' }, { email: 'a1_2@ktl.re.kr' }])
+    assert.deepEqual(await resolveKtlUser(db, 'a1b2', { adminEmail: 'a1_2@ktl.re.kr' }), { kind: 'session', userId: 'e1', created: false })
+    assert.equal(users[0].employeeNo, 'a1b2')
+    assert.deepEqual(await resolveKtlUser(db, 'a1_2', { adminEmail: 'a1_2@ktl.re.kr' }), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    // 소스에 ILIKE로 바뀌는 대소문자 무시 비교가 남지 않는다
+    assert.doesNotMatch(fs.readFileSync(path.join(process.cwd(), 'src/lib/ktl-user.ts'), 'utf8'), /mode:\s*'insensitive'/)
+  })
+  it('이메일 경로: 조회 뒤 ADMIN 승격이 끼어들면 연결하지 않고 403(같은 문구)', async () => {
+    const { db, users } = fakeUsers([{ email: '20300002@ktl.re.kr' }], { beforeClaim: promote })
+    assert.deepEqual(await resolveKtlUser(db, '20300002'), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    assert.equal(users[0].employeeNo, null)
+  })
+  it('이메일 경로: 조회 뒤 비활성화 → 403, 다른 사번 연결 → 기존 충돌 처리', async () => {
+    const a = fakeUsers([{ email: '20300003@ktl.re.kr' }], { beforeClaim: (u) => { u[0].isActive = false } })
+    assert.deepEqual(await resolveKtlUser(a.db, '20300003'), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    assert.equal(a.users[0].employeeNo, null)
+    const b = fakeUsers([{ email: '20300004@ktl.re.kr' }], { beforeClaim: (u) => { u[0].employeeNo = 'someone' } })
+    assert.deepEqual(await resolveKtlUser(b.db, '20300004'), { kind: 'invalid', message: KTL_CONFLICT_MESSAGE })
+    assert.equal(b.users[0].employeeNo, 'someone')
+  })
+  it('사번 경로: 조회 뒤 ADMIN 승격·ADMIN_EMAIL 주소로 변경이 끼어들면 세션 없음(403)', async () => {
+    const a = fakeUsers([{ email: 'x@example.com', employeeNo: '20300005' }], { beforeClaim: promote })
+    assert.deepEqual(await resolveKtlUser(a.db, '20300005'), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    const b = fakeUsers([{ email: 'x@example.com', employeeNo: '20300006' }], { beforeClaim: (u) => { u[0].email = 'root@example.com' } })
+    assert.deepEqual(await resolveKtlUser(b.db, '20300006', { adminEmail: 'root@example.com' }), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+  })
+  it('count 0인데 다시 보니 막을 이유가 없으면(경쟁이 풀림) 처음부터 한 번만 다시 — 두 번 연속이면 예외(세션 없음)', async () => {
+    const a = fakeUsers([{ email: '20300007@ktl.re.kr' }], { claimZero: 1 })
+    assert.deepEqual(await resolveKtlUser(a.db, '20300007'), { kind: 'session', userId: 'e1', created: false })
+    assert.equal(a.users[0].employeeNo, '20300007')
+    const b = fakeUsers([{ email: '20300008@ktl.re.kr' }], { claimZero: 2 })
+    await assert.rejects(resolveKtlUser(b.db, '20300008'))
+    assert.equal(b.users[0].employeeNo, null)
   })
 })
 

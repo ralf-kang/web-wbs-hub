@@ -11,14 +11,11 @@
  *    **신뢰 프록시가 전달 헤더 없이 보내면 프록시 주소로 판정**한다(사설 → 주소 기준 한도 꺼짐).
  * 주소를 모르면(null — preload 없음, 형식 오류) 주소 기준 한도만 꺼진다(로그인을 막지 않는다). 사번·이메일(식별자) 한도가 주 장치다.
  */
-const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/
-const IPV6 = /^[0-9a-f:]+$/i
-
 /** scripts/peer-addr-preload.cjs와 같은 값(tests/peer-addr.test.ts가 대조). */
 export const PEER_ADDR_HEADER = 'x-wbs-peer-addr'
 export const PEER_ADDR_HOOK_MARK = Symbol.for('wbs.peerAddrHook')
 
-import { cachedCidrList } from './cidr'
+import { cachedCidrList, canonicalIp } from './cidr'
 import { isPublicIp } from './ip-class'
 
 type Env = Record<string, string | undefined>
@@ -41,15 +38,12 @@ export function peerAddrHookInstalled(g: object = globalThis): boolean {
   return (g as Record<symbol, unknown>)[PEER_ADDR_HOOK_MARK] === true
 }
 
-/** IP 문자열 검증·정규화(IPv4-mapped IPv6 → IPv4, 소문자). 아니면 null. */
+/**
+ * IP 문자열 검증·정규화 = src/lib/cidr.ts canonicalIp 그대로(4차 결정 a — 정규화 함수는 하나).
+ * IPv4-mapped → IPv4, IPv6 → 소문자 압축 표기, `08.8.8.8`·`1.2.3.256` 같은 값은 null.
+ */
 export function normalizeIp(raw: string | null | undefined): string | null {
-  if (!raw) return null
-  let v = raw.trim().toLowerCase()
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(v)
-  if (mapped) v = mapped[1]
-  if (!v || v.length > 45) return null
-  if (IPV4.test(v) || (v.includes(':') && IPV6.test(v))) return v
-  return null
+  return canonicalIp(raw)
 }
 
 /**
@@ -57,15 +51,31 @@ export function normalizeIp(raw: string | null | undefined): string | null {
  *  socket-public / socket-private : 소켓 주소(preload)가 공인 / 사설·클러스터 대역
  *  socket-unknown                 : preload 없음·주소 형식 오류 → IP 모름
  *  trusted-proxy-xff              : 소켓 상대가 TRUSTED_PROXY_CIDRS → 전달 헤더(XFF 오른쪽 값, 없으면 X-Real-IP)의 사용자 주소
- *  trusted-proxy-noheader         : 소켓 상대가 신뢰 프록시인데 쓸 만한 전달 헤더가 없음 → **프록시 주소 자체로 판정**
+ *  trusted-proxy-noheader         : 소켓 상대가 신뢰 프록시인데 전달 헤더(XFF·X-Real-IP)가 **없음** → **프록시 주소 자체로 판정**
  *                                   (프록시 주소는 사설이므로 주소 기준 한도가 꺼진다 — src/lib/ip-class.ts)
+ *  trusted-proxy-badheader        : 신뢰 프록시가 전달 헤더를 보냈는데 값을 **해석할 수 없음**(`08.8.8.8`, `1.2.3.256`, 쓰레기 값 등)
+ *                                   → 프록시 주소를 키로 쓰고 **주소 기준 한도를 면제하지 않는다**(ipLimits 강제 on — 4차 결정 a).
+ *                                   해석 불가 값으로 면제를 얻는 우회를 막는다. 덮어쓰는 tls-edge라면 일어나지 않는 경로라 정상 사용자 영향 없음.
  *  proxy-xff / proxy-noheader     : TRUST_PROXY=1 모드(모든 요청의 XFF)
  */
-export type IpSource = 'socket-public' | 'socket-private' | 'socket-unknown' | 'trusted-proxy-xff' | 'trusted-proxy-noheader' | 'proxy-xff' | 'proxy-noheader'
+export type IpSource =
+  | 'socket-public'
+  | 'socket-private'
+  | 'socket-unknown'
+  | 'trusted-proxy-xff'
+  | 'trusted-proxy-noheader'
+  | 'trusted-proxy-badheader'
+  | 'proxy-xff'
+  | 'proxy-noheader'
 export interface ClientIpInfo {
+  /** canonicalIp로 정규화한 주소(버킷 키·게이트 키·로그에 그대로 쓰임). 모르면 null. */
   ip: string | null
   source: IpSource
+  /** 주소 기준 한도(IP 버킷·게이트 IP당 자리·전역 차단)를 켤지. 공인 주소면 true, trusted-proxy-badheader는 사설 프록시 주소라도 true. */
+  ipLimits: boolean
 }
+
+const info = (ip: string | null, source: IpSource, forceLimits = false): ClientIpInfo => ({ ip, source, ipLimits: ip !== null && (forceLimits || isPublicIp(ip)) })
 
 export function resolveClientInfo(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): ClientIpInfo {
   if (ipSourceMode(env) === 'proxy') {
@@ -74,19 +84,22 @@ export function resolveClientInfo(headers: HeaderLike, env: Env = process.env, h
     const parts = xff ? xff.split(',').map((p) => p.trim()) : []
     const picked = parts.length >= hops ? parts[parts.length - hops] : ''
     const ip = normalizeIp(picked)
-    return { ip, source: ip ? 'proxy-xff' : 'proxy-noheader' }
+    return info(ip, ip ? 'proxy-xff' : 'proxy-noheader')
   }
   // socket: 클라이언트 헤더(XFF 등)는 보지 않는다. preload가 덮어쓴 전용 헤더만, 그것도 preload가 설치된 프로세스에서만.
-  if (!hookInstalled) return { ip: null, source: 'socket-unknown' }
+  if (!hookInstalled) return info(null, 'socket-unknown')
   const peer = normalizeIp(headers.get(PEER_ADDR_HEADER))
-  if (!peer) return { ip: null, source: 'socket-unknown' }
-  if (!isTrustedProxy(peer, env)) return { ip: peer, source: isPublicIp(peer) ? 'socket-public' : 'socket-private' }
+  if (!peer) return info(null, 'socket-unknown')
+  if (!isTrustedProxy(peer, env)) return info(peer, isPublicIp(peer) ? 'socket-public' : 'socket-private')
   // 소켓 상대가 신뢰 프록시(tls-edge): 그 프록시가 덮어쓴 사용자 주소. 없거나 이상하면 **프록시 주소로 판정**한다
   // (프록시 주소는 사설 → 주소 기준 한도 꺼짐. 공인 사용자 주소가 있을 때만 IP 버킷·IP당 자리·전역 차단이 다시 켜진다).
-  const xff = headers.get('x-forwarded-for')
-  const right = xff ? xff.split(',').map((p) => p.trim()).filter(Boolean).pop() : undefined
-  const fwd = normalizeIp(right) ?? normalizeIp(headers.get('x-real-ip'))
-  return fwd ? { ip: fwd, source: 'trusted-proxy-xff' } : { ip: peer, source: 'trusted-proxy-noheader' }
+  // 해석할 수 없는 값을 보냈으면(badheader) 프록시 주소를 키로 쓰되 주소 기준 한도를 면제하지 않는다.
+  const right = headers.get('x-forwarded-for')?.split(',').map((p) => p.trim()).filter(Boolean).pop()
+  const realIp = headers.get('x-real-ip')?.trim() || undefined
+  const fwd = normalizeIp(right) ?? normalizeIp(realIp)
+  if (fwd) return info(fwd, 'trusted-proxy-xff')
+  if (right || realIp) return info(peer, 'trusted-proxy-badheader', true)
+  return info(peer, 'trusted-proxy-noheader')
 }
 
 export function getClientIp(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
