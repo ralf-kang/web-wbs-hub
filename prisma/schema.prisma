@@ -48,7 +48,10 @@ model User {
   email              String          @unique
   name               String
   department         String?
-  passwordHash       String
+  /// KTL 그룹웨어 사원번호(임직원 2단계 로그인 식별 키, NFKC·trim·소문자 정규화). 이메일 전용 계정은 null.
+  employeeNo         String?         @unique
+  /// bcrypt 해시. KTL 임직원 로그인으로 자동 생성된 계정은 null(이메일 로그인 불가).
+  passwordHash       String?
   systemRole         SystemRole      @default(USER)
   isActive           Boolean         @default(true)
   mustChangePassword Boolean         @default(false)
@@ -229,4 +232,20 @@ model TaskAuditLog {
 
   @@index([projectId, createdAt])
   @@index([taskId, createdAt])
+}
+
+/// 로그인 실패 한도 고정 창 카운터(src/lib/rate-limit.ts·login-throttle.ts). 재시작해도 유지된다.
+/// 해제는 SQL로만(docs/login-throttle-ops.md). 근거: work-library bf38b8d prisma/schema.prisma RateLimitBucket.
+model RateLimitBucket {
+  /// 예: 'login-fail:ktl:id:<사번>' | 'login-fail:password:ip:<IP>' | 'login-unreach:otp:id:<사번>'
+  key         String
+  /// 창 시작 시각(창 길이로 내림, UTC)
+  windowStart DateTime @map("window_start")
+  count       Int      @default(0)
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@id([key, windowStart])
+  /// 만료 행 정리용
+  @@index([windowStart])
+  @@map("rate_limit_buckets")
 }

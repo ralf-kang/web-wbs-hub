@@ -15,6 +15,7 @@ import {
   Plus,
   Shield,
   Upload,
+  UserRound,
   Users,
 } from 'lucide-react'
 import type { ProjectCategory, ProjectSummaryDto } from '@/types/wbs'
@@ -26,6 +27,8 @@ interface UserInfo {
   department: string | null
   systemRole: 'ADMIN' | 'USER'
   mustChangePassword: boolean
+  /** false면 KTL 임직원 로그인 전용 계정(비밀번호 없음) — 비밀번호 변경 UI 숨김 */
+  hasPassword: boolean
 }
 
 const CATEGORY_LABELS: Record<ProjectCategory, string> = {
@@ -36,11 +39,11 @@ const CATEGORY_LABELS: Record<ProjectCategory, string> = {
 
 export function ProjectHubClient({ initialUser }: { initialUser: UserInfo }) {
   const router = useRouter()
-  const [user] = useState(initialUser)
+  const [user, setUser] = useState(initialUser)
   const [projects, setProjects] = useState<ProjectSummaryDto[]>([])
   const [loading, setLoading] = useState(true)
   const [showCreate, setShowCreate] = useState(false)
-  const [showPasswordModal, setShowPasswordModal] = useState(initialUser.mustChangePassword)
+  const [showPasswordModal, setShowPasswordModal] = useState(initialUser.mustChangePassword && initialUser.hasPassword)
 
   const [name, setName] = useState('')
   const [code, setCode] = useState('')
@@ -54,6 +57,11 @@ export function ProjectHubClient({ initialUser }: { initialUser: UserInfo }) {
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [pwMsg, setPwMsg] = useState('')
+
+  // 내 정보(이름) — KTL 임직원 계정은 첫 로그인 때 이름이 사번이므로 여기서 고친다(PATCH /api/auth/me).
+  const [showProfileModal, setShowProfileModal] = useState(false)
+  const [profileName, setProfileName] = useState(initialUser.name)
+  const [profileMsg, setProfileMsg] = useState('')
 
   useEffect(() => {
     let active = true
@@ -115,6 +123,28 @@ export function ProjectHubClient({ initialUser }: { initialUser: UserInfo }) {
     router.refresh()
   }
 
+  async function handleSaveProfile(e: React.FormEvent) {
+    e.preventDefault()
+    setProfileMsg('')
+    const trimmed = profileName.trim()
+    if (!trimmed) {
+      setProfileMsg('이름을 입력해주세요.')
+      return
+    }
+    const res = await fetch('/api/auth/me', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: trimmed }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      setProfileMsg(data.error || '저장 실패')
+      return
+    }
+    setUser((u) => ({ ...u, name: data.user?.name ?? trimmed }))
+    setShowProfileModal(false)
+  }
+
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault()
     setPwMsg('')
@@ -170,12 +200,27 @@ export function ProjectHubClient({ initialUser }: { initialUser: UserInfo }) {
             )}
             <button
               type="button"
-              onClick={() => setShowPasswordModal(true)}
+              onClick={() => {
+                setProfileName(user.name)
+                setProfileMsg('')
+                setShowProfileModal(true)
+              }}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              title="비밀번호 변경"
+              title="내 정보(이름 수정)"
+              aria-label="내 정보(이름 수정)"
             >
-              <KeyRound className="h-3.5 w-3.5" />
+              <UserRound className="h-3.5 w-3.5" />
             </button>
+            {user.hasPassword && (
+              <button
+                type="button"
+                onClick={() => setShowPasswordModal(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                title="비밀번호 변경"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={handleLogout}
@@ -469,6 +514,42 @@ export function ProjectHubClient({ initialUser }: { initialUser: UserInfo }) {
                   className="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700"
                 >
                   변경하기
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {showProfileModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 px-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <h3 className="text-base font-bold text-slate-900 mb-1">내 정보</h3>
+            <p className="text-xs text-slate-500 mb-4">화면·코멘트에 표시될 이름을 입력하세요.</p>
+            <form onSubmit={handleSaveProfile} className="space-y-3">
+              <label htmlFor="profile-name" className="block text-xs font-semibold text-slate-700">이름</label>
+              <input
+                id="profile-name"
+                required
+                maxLength={60}
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+              {profileMsg && <p className="text-xs text-red-600">{profileMsg}</p>}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowProfileModal(false)}
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm text-slate-600"
+                >
+                  닫기
+                </button>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-emerald-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-emerald-700"
+                >
+                  저장
                 </button>
               </div>
             </form>

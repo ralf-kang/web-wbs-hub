@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
-import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/auth'
+import { SESSION_COOKIE_NAME, verifySessionToken } from '@/lib/session'
 
 const PUBLIC_PATHS = ['/login', '/invite', '/api/auth', '/api/invites', '/api/health', '/api/version']
 

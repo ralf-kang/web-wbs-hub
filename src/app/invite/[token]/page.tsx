@@ -200,8 +200,11 @@ export default function InvitePage() {
 
         {!info.currentUser && (
           <p className="mt-4 text-center text-xs text-slate-500">
-            이미 계정이 있나요?{' '}
-            <Link href={`/login?next=/invite/${token}`} className="font-semibold text-emerald-700 hover:underline">
+            이미 계정이 있거나 임직원(사번)이신가요?{' '}
+            <Link
+              href={`/login?next=${encodeURIComponent(`/invite/${token}`)}`}
+              className="font-semibold text-emerald-700 hover:underline"
+            >
               로그인 후 수락하기
             </Link>
           </p>
