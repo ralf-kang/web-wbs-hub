@@ -1,20 +1,15 @@
 // 근거(원본): work-library bf38b8d src/lib/client-ip.ts — 이식. 차이: 헤더·표식 이름 wl → wbs, SMTP 경고 함수 제외(이 서비스는 SMTP 없음),
-// 그리고 2026-12-28 총괄 결정 B로 (1) 신뢰할 프록시(TRUSTED_PROXY_CIDRS) 판정 추가, (2) IP를 모를 때 503(fail closed) 제거.
+// 2026-12-28 총괄 결정으로 (1) 신뢰할 프록시(TRUSTED_PROXY_CIDRS) 판정 추가, (2) IP를 모를 때 503(fail closed) 제거, (3) 판정 방식(IpSource) 반환.
 /**
- * 클라이언트 IP 결정(순수 함수). 판정 모드는 ipSourceMode() 하나로 정한다.
+ * 접속자 주소 결정(순수 함수). 판정 모드는 ipSourceMode() 하나로 정한다. 주소 기준 한도의 적용 여부는 src/lib/ip-class.ts(공인일 때만).
  *
  *  - 'proxy'  (TRUST_PROXY=1): 앱 앞에 반드시 프록시가 있는 배치 전용. x-forwarded-for의 **가장 오른쪽 값**(TRUST_PROXY_HOPS=N이면 오른쪽에서 N번째).
  *    직접 게시(NodePort·Docker 포트)에서 켜면 클라이언트가 XFF로 IP를 사칭할 수 있다 — Tanzu 배치에서는 켜지 않는다.
  *  - 'socket' (그 밖 전부 — 기본): 소켓 원격 주소(scripts/peer-addr-preload.cjs가 PEER_ADDR_HEADER에 덮어씀, 표식이 있을 때만 믿음).
- *    **소켓 상대가 TRUSTED_PROXY_CIDRS(예: tls-edge 주소)에 들 때만** 전달 헤더(X-Forwarded-For 오른쪽 값, 없으면 X-Real-IP)를 사용자 주소로 쓴다.
- *    tls-edge(nginx)는 두 헤더를 사용자 주소로 **덮어쓰므로** 그 값은 위조할 수 없다. 밖에서 http로 직접 들어온 요청의 XFF는 무시한다.
- *    주의: externalTrafficPolicy: Cluster의 SNAT 때문에 직접 요청도 소켓 주소가 노드·게이트웨이(클러스터 내부 대역)로 보일 수 있다.
- *    그래서 "내부 대역이면 헤더를 믿는다"는 규칙은 쓰지 않는다(사칭 허용). TRUSTED_PROXY_CIDRS에는 tls-edge 주소만 정확히 넣는다 — 확인 전에는 비워 둔다.
- *    LOGIN_IP_INTERNAL_CIDRS(src/lib/ip-budget.ts, IP 한도 완화)와는 별개 설정이다.
- * IP를 모르면(null — preload 없음, 신뢰 프록시인데 헤더 없음) 호출측은 **IP 단위 한도만 건너뛴다**(로그인을 막지 않는다, 결정 B).
- * 사번·이메일(식별자) 한도와 전역 한도가 주 장치다.
- *
- * 특수 주소 면제 없음(의도): 헤어핀·게이트웨이 주소도 일반 IP와 똑같이 센다(예외는 ip-budget.ts의 헤어핀 5배·내부 대역 설정뿐).
+ *    **소켓 상대가 TRUSTED_PROXY_CIDRS(선택, tls-edge 주소 /32·/128)에 들 때만** 전달 헤더(X-Forwarded-For 오른쪽 값, 없으면 X-Real-IP)를 사용자 주소로 쓴다.
+ *    밖에서 http로 직접 들어온 요청의 XFF는 무시한다. SNAT 때문에 직접 요청도 사설 주소로 보일 수 있으므로 "사설이면 헤더를 믿는다"는 규칙은 쓰지 않는다.
+ *    **신뢰 프록시가 전달 헤더 없이 보내면 프록시 주소로 판정**한다(사설 → 주소 기준 한도 꺼짐).
+ * 주소를 모르면(null — preload 없음, 형식 오류) 주소 기준 한도만 꺼진다(로그인을 막지 않는다). 사번·이메일(식별자) 한도가 주 장치다.
  */
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/
 const IPV6 = /^[0-9a-f:]+$/i
@@ -24,6 +19,7 @@ export const PEER_ADDR_HEADER = 'x-wbs-peer-addr'
 export const PEER_ADDR_HOOK_MARK = Symbol.for('wbs.peerAddrHook')
 
 import { cachedCidrList } from './cidr'
+import { isPublicIp } from './ip-class'
 
 type Env = Record<string, string | undefined>
 export const TRUSTED_PROXY_CIDRS_ENV = 'TRUSTED_PROXY_CIDRS'
@@ -56,42 +52,67 @@ export function normalizeIp(raw: string | null | undefined): string | null {
   return null
 }
 
-export function getClientIp(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
+/**
+ * 판정 방식(로그·관측용). 429·혼잡 로그와 운영 관측 절차(docs/tanzu-deploy.md)에 그대로 찍힌다.
+ *  socket-public / socket-private : 소켓 주소(preload)가 공인 / 사설·클러스터 대역
+ *  socket-unknown                 : preload 없음·주소 형식 오류 → IP 모름
+ *  trusted-proxy-xff              : 소켓 상대가 TRUSTED_PROXY_CIDRS → 전달 헤더(XFF 오른쪽 값, 없으면 X-Real-IP)의 사용자 주소
+ *  trusted-proxy-noheader         : 소켓 상대가 신뢰 프록시인데 쓸 만한 전달 헤더가 없음 → **프록시 주소 자체로 판정**
+ *                                   (프록시 주소는 사설이므로 주소 기준 한도가 꺼진다 — src/lib/ip-class.ts)
+ *  proxy-xff / proxy-noheader     : TRUST_PROXY=1 모드(모든 요청의 XFF)
+ */
+export type IpSource = 'socket-public' | 'socket-private' | 'socket-unknown' | 'trusted-proxy-xff' | 'trusted-proxy-noheader' | 'proxy-xff' | 'proxy-noheader'
+export interface ClientIpInfo {
+  ip: string | null
+  source: IpSource
+}
+
+export function resolveClientInfo(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): ClientIpInfo {
   if (ipSourceMode(env) === 'proxy') {
     const hops = Math.max(1, parseInt(env.TRUST_PROXY_HOPS ?? '1', 10) || 1)
     const xff = headers.get('x-forwarded-for')
     const parts = xff ? xff.split(',').map((p) => p.trim()) : []
     const picked = parts.length >= hops ? parts[parts.length - hops] : ''
-    return normalizeIp(picked)
+    const ip = normalizeIp(picked)
+    return { ip, source: ip ? 'proxy-xff' : 'proxy-noheader' }
   }
   // socket: 클라이언트 헤더(XFF 등)는 보지 않는다. preload가 덮어쓴 전용 헤더만, 그것도 preload가 설치된 프로세스에서만.
-  if (!hookInstalled) return null
+  if (!hookInstalled) return { ip: null, source: 'socket-unknown' }
   const peer = normalizeIp(headers.get(PEER_ADDR_HEADER))
-  if (!isTrustedProxy(peer, env)) return peer
-  // 소켓 상대가 tls-edge: 그 프록시가 덮어쓴 사용자 주소. 없거나 이상하면 모름(null) — 프록시 주소로 대신 세지 않는다(전 사용자 공용 버킷 방지).
+  if (!peer) return { ip: null, source: 'socket-unknown' }
+  if (!isTrustedProxy(peer, env)) return { ip: peer, source: isPublicIp(peer) ? 'socket-public' : 'socket-private' }
+  // 소켓 상대가 신뢰 프록시(tls-edge): 그 프록시가 덮어쓴 사용자 주소. 없거나 이상하면 **프록시 주소로 판정**한다
+  // (프록시 주소는 사설 → 주소 기준 한도 꺼짐. 공인 사용자 주소가 있을 때만 IP 버킷·IP당 자리·전역 차단이 다시 켜진다).
   const xff = headers.get('x-forwarded-for')
   const right = xff ? xff.split(',').map((p) => p.trim()).filter(Boolean).pop() : undefined
-  return normalizeIp(right) ?? normalizeIp(headers.get('x-real-ip'))
+  const fwd = normalizeIp(right) ?? normalizeIp(headers.get('x-real-ip'))
+  return fwd ? { ip: fwd, source: 'trusted-proxy-xff' } : { ip: peer, source: 'trusted-proxy-noheader' }
 }
 
-/** production인데 IP 판정 수단(preload·TRUST_PROXY)이 없는가 — 이때는 IP 단위 한도 없이 동작한다(경고만, 결정 B). */
+export function getClientIp(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
+  return resolveClientInfo(headers, env, hookInstalled).ip
+}
+
+/** production인데 IP 판정 수단(preload·TRUST_PROXY)이 없는가 — 이때는 주소를 모르는 것으로 보고 주소 기준 한도(IP 버킷·IP당 자리·전역 차단) 없이 동작한다(경고만, 결정 B). */
 export function ipSourceMissing(env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): boolean {
   return env.NODE_ENV === 'production' && env.TRUST_PROXY !== '1' && !hookInstalled
 }
 
-/** 무인증 인증 경로(로그인·OTP)용 클라이언트 IP. 모르면 null → IP 단위 한도만 건너뛴다(로그인은 막지 않는다). */
-export function resolveClientIp(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
-  return getClientIp(headers, env, hookInstalled)
+/** 무인증 인증 경로(로그인·OTP)용 접속자 주소와 판정 방식. 주소가 공인이 아니거나 모르면 주소 기준 한도가 꺼진다(로그인은 막지 않는다). */
+export function resolveClientIp(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): ClientIpInfo {
+  return resolveClientInfo(headers, env, hookInstalled)
 }
 
 /** production 기동 시 IP 판정 방식 경고(정상이면 null). instrumentation.ts가 사용. */
 export function trustProxyWarning(env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
   const out: string[] = []
   if (ipSourceMissing(env, hookInstalled)) {
-    out.push('[security] 소켓 주소 preload(peer-addr-preload.cjs)가 로드되지 않았고 TRUST_PROXY도 설정되지 않아 클라이언트 IP를 판정할 수 없습니다 — IP 단위 로그인 한도 없이 동작합니다(사번·이메일·전역 한도는 그대로). 컨테이너 엔트리포인트(docker-entrypoint.sh)로 기동하세요.')
+    out.push('[security] 소켓 주소 preload(peer-addr-preload.cjs)가 로드되지 않았고 TRUST_PROXY도 설정되지 않아 클라이언트 IP를 판정할 수 없습니다 — 주소 기준 한도(IP 버킷·IP당 자리·전역 차단) 없이 동작합니다(사번·이메일 한도와 동시 실행 게이트는 그대로). 컨테이너 엔트리포인트(docker-entrypoint.sh)로 기동하세요.')
   }
   const t = cachedTrusted(env[TRUSTED_PROXY_CIDRS_ENV])
   if (t.invalid.length) out.push(`[security] ${TRUSTED_PROXY_CIDRS_ENV}에서 무시한 값: ${t.invalid.join(', ')}(형식 오류 또는 너무 넓은 대역)`)
+  const wide = t.valid.filter((v) => !v.endsWith('/32') && !v.endsWith('/128'))
+  if (wide.length) out.push(`[security] ${TRUSTED_PROXY_CIDRS_ENV}에는 tls-edge 주소 하나씩(/32, IPv6 /128)만 넣으세요 — 대역 값: ${wide.join(', ')}`)
   if (env.TRUST_PROXY === '1' && t.valid.length) out.push(`[security] TRUST_PROXY=1이면 ${TRUSTED_PROXY_CIDRS_ENV}는 쓰이지 않습니다(모든 요청의 XFF를 믿음). 직접 게시 배치라면 TRUST_PROXY를 끄세요.`)
   return out.length ? out.join('\n') : null
 }
@@ -102,6 +123,6 @@ export function ipSourceNotice(env: Env = process.env, hookInstalled: boolean = 
   if (env.TRUST_PROXY === '1') return `[auth] 클라이언트 IP = x-forwarded-for 오른쪽에서 ${Math.max(1, parseInt(env.TRUST_PROXY_HOPS ?? '1', 10) || 1)}번째(TRUST_PROXY=1)`
   if (!hookInstalled) return null
   const t = cachedTrusted(env[TRUSTED_PROXY_CIDRS_ENV])
-  if (t.valid.length) return `[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload). 소켓 상대가 신뢰 프록시(${t.valid.join(', ')})일 때만 X-Forwarded-For/X-Real-IP 사용`
-  return '[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload) — 전달 헤더(x-forwarded-for 등)는 무시(TRUSTED_PROXY_CIDRS 비어 있음)'
+  if (t.valid.length) return `[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload). 소켓 상대가 신뢰 프록시(${t.valid.join(', ')})일 때만 X-Forwarded-For/X-Real-IP 사용(헤더 없으면 프록시 주소). 주소 기준 한도는 공인 주소에만`
+  return '[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload) — 전달 헤더(x-forwarded-for 등)는 무시(TRUSTED_PROXY_CIDRS 비어 있음). 주소 기준 한도는 공인 주소에만'
 }

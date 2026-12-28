@@ -10,6 +10,10 @@
  *     isActive true, systemRole USER(관리자 신규 부여 없음), 프로젝트 권한 없음, name=사번(그룹웨어가 이름을 주지 않음 — 사용자가 「내 정보」에서 수정),
  *     passwordHash null(이메일 로그인·비밀번호 변경 불가)
  *  - 동시 첫 로그인으로 unique 충돌(P2002)이 나면 처음부터 한 번 다시 조회한다(500 대신 기존 계정으로 로그인).
+ *  - **관리자 계정 보호(2026-12-28 3차 결정)**: 찾은 계정(사번으로든 이메일로든)이 systemRole ADMIN이거나 email이 ADMIN_EMAIL(정규화 비교)이면
+ *    연결·로그인하지 않는다 → 비활성 계정과 **같은 403·같은 문구**(KTL_DISABLED_MESSAGE). 이 판정은 그룹웨어 OTP 통과 뒤(라우트가 이 함수를
+ *    부르는 시점)에만 하므로 OTP를 모르는 사람에게 계정 존재 여부가 드러나지 않는다. 같은 문구를 쓰는 이유: 문구로 "관리자 계정이 있다"는
+ *    사실을 알리지 않기 위함(정상 직원에게는 어차피 관리자에게 문의하라는 안내로 충분). 자동 생성 경로는 USER라 해당 없음.
  *  - 원본의 최고관리자 차단(isSuperAdminIdentity)·SEED_ADMIN 부여·감사 로그·lastLoginAt은 없다:
  *    이 서비스에는 최고관리자 경로가 없고(총괄 결정), User에 lastLoginAt이 없으며 감사 로그(TaskAuditLog)는 작업 단위다.
  * 테스트에서 가짜 DB를 넣기 위해 prisma 싱글턴 대신 db를 인자로 받는다(구조적 최소 타입).
@@ -26,6 +30,22 @@ export interface KtlUserRow {
   id: string
   isActive: boolean
   employeeNo: string | null
+  email: string
+  systemRole: string
+}
+
+export interface ResolveKtlUserOptions {
+  /** env ADMIN_EMAIL(시스템 관리자 예외 주소). 이 주소의 계정에는 KTL로 연결·로그인하지 않는다. */
+  adminEmail?: string | null
+}
+
+const emailKey = (e: string) => normalizeEmail(e) ?? e.normalize('NFKC').trim().toLowerCase()
+
+/** KTL 로그인으로 연결·로그인하면 안 되는 계정인가(ADMIN 또는 ADMIN_EMAIL). */
+export function isKtlProtectedAccount(row: Pick<KtlUserRow, 'email' | 'systemRole'>, adminEmail?: string | null): boolean {
+  if (row.systemRole === 'ADMIN') return true
+  const admin = adminEmail?.trim()
+  return !!admin && emailKey(row.email) === emailKey(admin)
 }
 
 export interface KtlUserDb {
@@ -75,17 +95,18 @@ function isUniqueViolation(e: unknown): boolean {
   return (e as { code?: string } | null)?.code === 'P2002'
 }
 
-async function resolveOnce(db: KtlUserDb, employeeNo: string): Promise<ResolveKtlUserResult> {
+async function resolveOnce(db: KtlUserDb, employeeNo: string, opts: ResolveKtlUserOptions): Promise<ResolveKtlUserResult> {
   const byEmpNo = await db.user.findUnique({ where: { employeeNo } })
   if (byEmpNo) {
-    if (!byEmpNo.isActive) return { kind: 'disabled', message: KTL_DISABLED_MESSAGE }
+    if (!byEmpNo.isActive || isKtlProtectedAccount(byEmpNo, opts.adminEmail)) return { kind: 'disabled', message: KTL_DISABLED_MESSAGE }
     return { kind: 'session', userId: byEmpNo.id, created: false }
   }
 
   const email = ktlEmailFor(employeeNo)
   const byEmail = await db.user.findUnique({ where: { email } })
   if (byEmail) {
-    if (!byEmail.isActive) return { kind: 'disabled', message: KTL_DISABLED_MESSAGE }
+    // 관리자 계정이면 employeeNo를 채우지 않는다(연결 자체를 막음) — 비활성과 같은 응답.
+    if (!byEmail.isActive || isKtlProtectedAccount(byEmail, opts.adminEmail)) return { kind: 'disabled', message: KTL_DISABLED_MESSAGE }
     // 이미 다른 사번이 연결된 계정이면 덮어쓰지 않는다(employeeNo 조회에서 안 잡혔으므로 다른 값).
     if (byEmail.employeeNo && byEmail.employeeNo !== employeeNo) {
       return { kind: 'invalid', message: KTL_CONFLICT_MESSAGE }
@@ -114,14 +135,14 @@ async function resolveOnce(db: KtlUserDb, employeeNo: string): Promise<ResolveKt
   return { kind: 'session', userId: created.id, created: true }
 }
 
-export async function resolveKtlUser(db: KtlUserDb, loginId: string): Promise<ResolveKtlUserResult> {
+export async function resolveKtlUser(db: KtlUserDb, loginId: string, opts: ResolveKtlUserOptions = {}): Promise<ResolveKtlUserResult> {
   const employeeNo = normalizeEmployeeNo(loginId)
   if (!employeeNo) return { kind: 'invalid', message: KTL_INVALID_ID_MESSAGE }
   try {
-    return await resolveOnce(db, employeeNo)
+    return await resolveOnce(db, employeeNo, opts)
   } catch (e) {
     // 동시 첫 로그인(같은 사번 두 요청이 동시에 create/연결) → 먼저 끝난 쪽 계정으로 다시 조회.
     if (!isUniqueViolation(e)) throw e
-    return resolveOnce(db, employeeNo)
+    return resolveOnce(db, employeeNo, opts)
   }
 }

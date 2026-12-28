@@ -21,6 +21,8 @@ import {
 import { PENDING_COOKIE, PENDING_COOKIE_PATH, PENDING_TTL_SECONDS, matchPendingLoginId, signPendingToken, verifyPendingToken } from '../src/lib/ktl-pending'
 import {
   KTL_CONFLICT_MESSAGE,
+  KTL_DISABLED_MESSAGE,
+  isKtlProtectedAccount,
   KTL_INVALID_EMAIL_MESSAGE,
   isKtlReservedEmail,
   normalizeEmployeeNo,
@@ -268,12 +270,12 @@ describe('그룹웨어 연결 실패 원인 분류(결정 F, src/lib/ktl-diag.ts
 })
 
 // ── 계정 연결(resolveKtlUser) — 중복 계정이 생기지 않음을 증명 ─────────────────────────
-type Row = KtlUserRow & { email: string; name: string; passwordHash: string | null; systemRole: string }
+type Row = KtlUserRow & { name: string; passwordHash: string | null }
 
 function fakeUsers(initial: Partial<Row>[] = [], opts: { raceOnCreate?: boolean } = {}) {
   const users: Row[] = initial.map((u, i) => ({ id: `e${i + 1}`, isActive: true, employeeNo: null, email: '', name: '', passwordHash: 'h', systemRole: 'USER', ...u }))
   let raced = false
-  const pick = (u: Row): KtlUserRow => ({ id: u.id, isActive: u.isActive, employeeNo: u.employeeNo })
+  const pick = (u: Row): KtlUserRow => ({ id: u.id, isActive: u.isActive, employeeNo: u.employeeNo, email: u.email, systemRole: u.systemRole })
   const unique = (field: 'email' | 'employeeNo', v: string | null, selfId?: string) => {
     if (v !== null && users.some((u) => u.id !== selfId && u[field] === v)) throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' })
   }
@@ -305,6 +307,38 @@ function fakeUsers(initial: Partial<Row>[] = [], opts: { raceOnCreate?: boolean 
   }
   return { db, users }
 }
+
+describe('resolveKtlUser — 관리자 계정 보호(3차 결정 7)', () => {
+  it('사번으로 찾은 계정이 ADMIN이면 비활성과 같은 거부(403 문구), 연결 정보는 그대로', async () => {
+    const { db, users } = fakeUsers([{ email: 'boss@example.com', employeeNo: '20000001', systemRole: 'ADMIN' }])
+    assert.deepEqual(await resolveKtlUser(db, '20000001'), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    assert.equal(users.length, 1)
+  })
+  it('이메일(사번@ktl.re.kr)로 찾은 계정이 ADMIN이면 employeeNo를 채우지 않고 거부', async () => {
+    const { db, users } = fakeUsers([{ email: '20000002@ktl.re.kr', systemRole: 'ADMIN' }])
+    assert.deepEqual(await resolveKtlUser(db, '20000002'), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    assert.equal(users[0].employeeNo, null)
+    assert.equal(users.length, 1)
+  })
+  it('email이 ADMIN_EMAIL(정규화 비교)인 계정은 USER여도 거부 — 사번·이메일 어느 경로로 찾든', async () => {
+    const a = fakeUsers([{ email: '20000003@ktl.re.kr' }])
+    assert.deepEqual(await resolveKtlUser(a.db, '20000003', { adminEmail: ' 20000003@KTL.re.kr ' }), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    assert.equal(a.users[0].employeeNo, null)
+    const b = fakeUsers([{ email: 'root@example.com', employeeNo: '20000004' }])
+    assert.deepEqual(await resolveKtlUser(b.db, '20000004', { adminEmail: 'root@example.com' }), { kind: 'disabled', message: KTL_DISABLED_MESSAGE })
+    // ADMIN_EMAIL이 다른 주소면 일반 계정은 그대로 로그인
+    assert.deepEqual(await resolveKtlUser(b.db, '20000004', { adminEmail: 'other@example.com' }), { kind: 'session', userId: 'e1', created: false })
+  })
+  it('자동 생성 경로는 USER(해당 없음), isKtlProtectedAccount 판정', async () => {
+    const { db, users } = fakeUsers()
+    assert.equal((await resolveKtlUser(db, '20000005', { adminEmail: 'root@example.com' })).kind, 'session')
+    assert.equal(users[0].systemRole, 'USER')
+    assert.equal(isKtlProtectedAccount({ email: 'a@x.com', systemRole: 'ADMIN' }), true)
+    assert.equal(isKtlProtectedAccount({ email: 'A@X.com', systemRole: 'USER' }, 'a@x.com'), true)
+    assert.equal(isKtlProtectedAccount({ email: 'a@x.com', systemRole: 'USER' }, ''), false)
+    assert.equal(isKtlProtectedAccount({ email: 'a@x.com', systemRole: 'USER' }, null), false)
+  })
+})
 
 describe('resolveKtlUser — 계정 연결 규칙(기준 §2)', () => {
   it('같은 사번 2회 로그인 → 계정 1개(두 번째는 employeeNo로 찾음)', async () => {

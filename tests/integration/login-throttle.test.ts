@@ -9,9 +9,13 @@
  *  6) 커넥션을 못 얻으면(P2024) 예외가 아니라 busy
  *  7) 운영 문서의 해제 SQL 키 계산이 앱과 같다
  *  8) resolveKtlUser: 실제 unique 제약에서 동시 첫 로그인 20건 → 계정 1개, 500 없음
+ *  9) resolveKtlUser: ADMIN·ADMIN_EMAIL 계정에는 연결·로그인하지 않음(3차 결정 7)
+ * 10~12) 한 사람이 전원을 막을 수 없음(3차 결정 1·2·4): 사설 소켓에서 서로 다른 사번·이메일로 30회·101회 실패해도
+ *        다른 사번의 올바른 자격 증명은 성공. 공인 소켓에서는 기존대로 IP(30)·전역(100) 차단(대조)
  */
 import { after, before, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { windowStartOf } from '../../src/lib/rate-limit'
@@ -19,6 +23,8 @@ import { ConcurrencyGate } from '../../src/lib/login-gate'
 import { LOGIN_GATE_OPTIONS, LOGIN_THROTTLE, attemptLogin, throttleHooks, throttleId, type LoginGates, type Rule } from '../../src/lib/login-throttle'
 import { resolveKtlUser, type KtlUserDb } from '../../src/lib/ktl-user'
 import { getTestPrisma, pooled, prepareTestDb, skipReason, truncateAll } from './db'
+import { handleKtlLogin, handlePasswordLogin, type AuthDeps, type AuthRequest } from '../../src/lib/auth-handlers'
+import { PEER_ADDR_HEADER } from '../../src/lib/client-ip'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const freshGates = (): LoginGates => ({ db: new ConcurrencyGate(LOGIN_GATE_OPTIONS.db), upstream: new ConcurrencyGate(LOGIN_GATE_OPTIONS.upstream) })
@@ -30,6 +36,10 @@ const root = path.resolve(__dirname, '..', '..', '..')
 
 describe('로그인 실패 제한(통합, 실제 PG)', { skip: skipReason }, () => {
   const prisma = () => getTestPrisma()
+  // 10)~12)는 성공 시 세션 쿠키를 서명한다 — 시험마다 새로 만든 임의 키(비밀값 아님), 끝나면 원래대로
+  const savedAuthSecret = process.env.AUTH_SECRET
+  before(() => { process.env.AUTH_SECRET = randomBytes(32).toString('base64') })
+  after(() => { if (savedAuthSecret === undefined) delete process.env.AUTH_SECRET; else process.env.AUTH_SECRET = savedAuthSecret })
   before(() => prepareTestDb())
   beforeEach(async () => truncateAll(prisma()))
   after(async () => prisma().$disconnect())
@@ -126,7 +136,7 @@ describe('로그인 실패 제한(통합, 실제 PG)', { skip: skipReason }, () 
     }
   })
 
-  it('5) 서로 다른 사번 200건 동시(전역 한도 20) → 초과분 ≤ 업스트림 게이트 동시 수(8)', async () => {
+  it('5) 서로 다른 사번·서로 다른 공인 IP 200건 동시(전역 한도 20) → 초과분 ≤ 업스트림 게이트 동시 수(8)', async () => {
     const rule: Rule = { ...LOGIN_THROTTLE.ktl, globalFails: 20, globalWindowSec: 300 }
     const db = pooled(5)
     const gates = freshGates()
@@ -135,7 +145,8 @@ describe('로그인 실패 제한(통합, 실제 PG)', { skip: skipReason }, () 
       await Promise.all(Array.from({ length: 5 }, () => db.$executeRaw`SELECT pg_sleep(0.05)`))
       let calls = 0
       await Promise.all(Array.from({ length: 200 }, (_, i) =>
-        attemptLogin(db, { scope: 'ktl', id: `S${i}`, ip: null }, async () => (calls++, await sleep(50), { outcome: 'rejected' as const, value: null }), { rule, gates })))
+        // 전역 차단은 공인 주소에만 걸리므로(사설·모름은 관측만, 3차 결정) 서로 다른 공인 주소로 보낸다
+        attemptLogin(db, { scope: 'ktl', id: `S${i}`, ip: `203.0.113.${i}` }, async () => (calls++, await sleep(50), { outcome: 'rejected' as const, value: null }), { rule, gates })))
       assert.ok(calls >= 20 && calls - 20 <= LOGIN_GATE_OPTIONS.upstream.concurrency, String(calls))
     } finally {
       await db.$disconnect()
@@ -168,14 +179,15 @@ describe('로그인 실패 제한(통합, 실제 PG)', { skip: skipReason }, () 
     assert.ok(w)
     const [{ ws, now }] = await prisma().$queryRawUnsafe<{ ws: Date; now: Date }[]>(`SELECT (${w![1]})::timestamp(3) AS ws, now() AS now`)
     assert.equal(new Date(ws).getTime(), windowStartOf(new Date(now), 300).getTime())
-    await attemptLogin(prisma(), { scope: 'ktl', id: 'doc-check', ip: null }, async () => ({ outcome: 'rejected' as const, value: null }), { gates: freshGates() })
+    // 문서의 전역 키('login-fail:ktl:global')는 공인 주소 실패만 센다(사설·모름은 ':global-observe')
+    await attemptLogin(prisma(), { scope: 'ktl', id: 'doc-check', ip: '198.51.100.99' }, async () => ({ outcome: 'rejected' as const, value: null }), { gates: freshGates() })
     const [{ n }] = await prisma().$queryRawUnsafe<{ n: bigint }[]>(`SELECT count(*) AS n FROM public.rate_limit_buckets WHERE key = 'login-fail:ktl:global' AND window_start = ${w![1]}`)
     assert.equal(Number(n), 1)
   })
 
   it('8) resolveKtlUser(실제 unique 제약): 같은 사번 동시 첫 로그인 20건·변형 입력 → 계정 1개, 예외 없음', async () => {
     const p = prisma()
-    const SEL = { id: true, isActive: true, employeeNo: true } as const
+    const SEL = { id: true, isActive: true, employeeNo: true, email: true, systemRole: true } as const
     const db: KtlUserDb = {
       user: {
         findUnique: (a) => p.user.findUnique({ where: a.where, select: SEL }),
@@ -195,5 +207,96 @@ describe('로그인 실패 제한(통합, 실제 PG)', { skip: skipReason }, () 
     const linked = await Promise.all(Array.from({ length: 10 }, () => resolveKtlUser(db, 'LINK01')))
     assert.ok(linked.every((r) => r.kind === 'session'))
     assert.equal(await p.user.count({ where: { OR: [{ employeeNo: 'link01' }, { email: 'link01@ktl.re.kr' }] } }), 1)
+  })
+
+  it('9) resolveKtlUser(실제 DB): ADMIN 계정(사번·이메일 어느 경로든)·ADMIN_EMAIL 계정은 비활성과 같은 거부, employeeNo를 채우지 않음', async () => {
+    const p = prisma()
+    const SEL = { id: true, isActive: true, employeeNo: true, email: true, systemRole: true } as const
+    const db: KtlUserDb = {
+      user: {
+        findUnique: (a) => p.user.findUnique({ where: a.where, select: SEL }),
+        update: (a) => p.user.update({ where: a.where, data: a.data, select: SEL }),
+        create: (a) => p.user.create({ data: a.data, select: SEL }),
+      },
+    }
+    await p.user.create({ data: { email: 'adm01@ktl.re.kr', name: '관리자1', passwordHash: 'x', systemRole: 'ADMIN' } })
+    await p.user.create({ data: { email: 'boss@example.com', name: '관리자2', passwordHash: 'x', systemRole: 'ADMIN', employeeNo: 'adm02' } })
+    await p.user.create({ data: { email: 'adm03@ktl.re.kr', name: '예외 주소', passwordHash: 'x' } })
+    for (const [id, opts] of [['ADM01', {}], ['adm02', {}], ['adm03', { adminEmail: 'ADM03@ktl.re.kr' }]] as const) {
+      const r = await resolveKtlUser(db, id, opts)
+      assert.equal(r.kind, 'disabled', id)
+    }
+    assert.equal((await p.user.findUnique({ where: { email: 'adm01@ktl.re.kr' } }))!.employeeNo, null)
+    assert.equal((await p.user.findUnique({ where: { email: 'adm03@ktl.re.kr' } }))!.employeeNo, null)
+    assert.equal(await p.user.count(), 3) // 새 계정도 만들지 않는다
+  })
+
+  // ── 10~12: 라우트 처리 본문(auth-handlers)을 실제 PG 버킷으로 — 그룹웨어·비밀번호 검증은 가짜(실제 그룹웨어 호출 없음) ──
+  const ORIGIN = 'http://wbs.test.invalid:30508'
+  const ENV = { NODE_ENV: 'production', KTL_AUTH_AES_KEY: 'int-test-dummy-key' }
+  const req = (body: unknown, peer: string): AuthRequest => ({
+    headers: new Headers({ 'content-type': 'application/json', origin: ORIGIN, host: 'wbs.test.invalid:30508', [PEER_ADDR_HEADER]: peer, 'x-forwarded-for': '203.0.113.200' }),
+    cookie: () => undefined,
+    json: async () => body,
+  })
+  const deps = (): AuthDeps => ({
+    db: prisma(),
+    env: ENV,
+    hookInstalled: true,
+    gates: freshGates(),
+    // 사번 GOOD + 비밀번호 right만 성공, 나머지는 그룹웨어 거부
+    verifyCredentials: async (id, pw) => (id === 'GOOD' && pw === 'right' ? { ok: true } : { ok: false, kind: 'rejected', message: 'x' }),
+    findPasswordUser: async (email) => (email === 'good@example.com' ? { id: 'u-good', email, isActive: true, passwordHash: 'h', employeeNo: null, systemRole: 'USER' } : null),
+    verifyPassword: async (plain, hash) => hash === 'h' && plain === 'right',
+    resolveUser: async () => ({ kind: 'session', userId: 'u', created: false }),
+  })
+  const ktlFail = async (n: number, peer: (i: number) => string, from = 0) => {
+    const st: number[] = []
+    for (let i = from; i < from + n; i++) st.push((await handleKtlLogin(req({ loginId: `bad-${i}`, password: 'x' }, peer(i)), deps())).status)
+    return st
+  }
+  const pwFail = async (n: number, peer: (i: number) => string, from = 0) => {
+    const st: number[] = []
+    for (let i = from; i < from + n; i++) st.push((await handlePasswordLogin(req({ email: `bad-${i}@example.com`, password: 'x' }, peer(i)), deps())).status)
+    return st
+  }
+  const sumKeys = async (prefix: string) => (await prisma().rateLimitBucket.findMany({ where: { key: { startsWith: prefix } } })).reduce((s, r) => s + r.count, 0)
+  const PRIVATE = '10.244.3.7' // SNAT된 노드·tls-edge 주소처럼 보이는 사설 소켓
+
+  it('10) 사설 소켓: 한 IP가 서로 다른 사번으로 30회·101회 실패해도 다른 사번의 올바른 자격 증명은 성공(IP 버킷 없음, 전역은 관찰용 계수만)', async () => {
+    assert.ok((await ktlFail(30, () => PRIVATE)).every((s) => s === 401))
+    assert.equal((await handleKtlLogin(req({ loginId: 'GOOD', password: 'right' }, PRIVATE), deps())).status, 200)
+    assert.ok((await ktlFail(71, () => PRIVATE, 30)).every((s) => s === 401)) // 누적 101회
+    assert.equal((await handleKtlLogin(req({ loginId: 'GOOD', password: 'right' }, PRIVATE), deps())).status, 200)
+    assert.equal(await sumKeys('login-fail:ktl:ip:'), 0)
+    assert.equal(await sumKeys('login-fail:ktl:global-observe'), 101) // 관찰용 별도 키로는 센다
+    assert.equal((await prisma().rateLimitBucket.count({ where: { key: 'login-fail:ktl:global' } })), 0)
+    // 사설 쪽 101회 실패가 공인 사용자의 전역 차단도 만들지 않는다
+    assert.equal((await handleKtlLogin(req({ loginId: 'GOOD', password: 'right' }, '198.51.100.20'), deps())).status, 200)
+  })
+
+  it('11) 사설 소켓(이메일 경로): 30회·101회 실패 뒤에도 다른 이메일의 올바른 비밀번호는 성공', async () => {
+    assert.ok((await pwFail(30, () => PRIVATE)).every((s) => s === 401))
+    assert.equal((await handlePasswordLogin(req({ email: 'good@example.com', password: 'right' }, PRIVATE), deps())).status, 200)
+    assert.ok((await pwFail(71, () => PRIVATE, 30)).every((s) => s === 401))
+    assert.equal((await handlePasswordLogin(req({ email: 'good@example.com', password: 'right' }, PRIVATE), deps())).status, 200)
+    assert.equal(await sumKeys('login-fail:password:ip:'), 0)
+    assert.equal(await sumKeys('login-fail:password:global-observe'), 101)
+    assert.equal((await prisma().rateLimitBucket.count({ where: { key: 'login-fail:password:global' } })), 0)
+    assert.equal((await handlePasswordLogin(req({ email: 'good@example.com', password: 'right' }, '198.51.100.21'), deps())).status, 200)
+  })
+
+  it('12) 대조 — 공인 소켓: 한 IP 30회 실패 뒤 31번째는 올바른 자격 증명도 429(IP 버킷), 서로 다른 공인 IP 100회 실패 뒤 전역 429', async () => {
+    const PUB = '198.51.100.10'
+    assert.ok((await ktlFail(30, () => PUB)).every((s) => s === 401))
+    assert.equal((await handleKtlLogin(req({ loginId: 'GOOD', password: 'right' }, PUB), deps())).status, 429)
+    assert.equal(await sumKeys(`login-fail:ktl:ip:${PUB}`), 30)
+    await truncateAll(prisma())
+    // 전역: 100개의 서로 다른 공인 주소(각 1회) → 새 공인 주소의 올바른 자격 증명도 429
+    const pub = (i: number) => `203.0.${Math.floor(i / 250)}.${(i % 250) + 1}`
+    assert.ok((await pwFail(100, pub)).every((s) => s === 401))
+    assert.equal((await handlePasswordLogin(req({ email: 'good@example.com', password: 'right' }, '192.0.2.77'), deps())).status, 429)
+    // 같은 상태에서 사설 소켓은 전역 차단을 받지 않는다
+    assert.equal((await handlePasswordLogin(req({ email: 'good@example.com', password: 'right' }, PRIVATE), deps())).status, 200)
   })
 })

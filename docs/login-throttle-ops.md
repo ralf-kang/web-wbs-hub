@@ -1,7 +1,7 @@
 # 로그인 실패 한도 — 운영 절차(잠금 해제 SQL)
 
 > 근거: 기준 문서 `work-log/login-standard-3506-2026-12-28.md` §4·§6.3-14, 원본 work-library `docs/OPERATOR-HANDOVER.md` §13(bf38b8d).
-> 코드: `src/lib/login-throttle.ts`(규칙·키), `src/lib/rate-limit.ts`(저장), `src/lib/ip-budget.ts`(헤어핀 5배).
+> 코드: `src/lib/login-throttle.ts`(규칙·키), `src/lib/rate-limit.ts`(저장), `src/lib/ip-class.ts`(공인·사설 주소 판정).
 > **관리 화면 해제 기능은 없다.** 한도는 DB(`public.rate_limit_buckets`)에 저장되므로 **파드를 재시작해도 풀리지 않는다.** 아래 SQL로만 푼다.
 
 ## 1. 언제 잠기나
@@ -12,9 +12,9 @@
 | 임직원 Google OTP | 사번당 10분 5회, 하루 20회(초과하면 pending 쿠키도 지워 1단계부터 다시) | `'login-fail:otp:id:'` · `'login-fail:otp:id-day:'` + 사번 |
 | 이메일·비밀번호 | 이메일당 임의의 30분 구간 3회, 하루 10회 | `'login-fail:password:id:'` · `'login-fail:password:id-day:'` + 이메일 |
 | 이메일·비밀번호 — **`ADMIN_EMAIL` 주소만** | 임의의 30분 구간 3회(**하루 한도 없음**, 2026-12-28 결정) | `'login-fail:password:id:'` + 관리자 이메일(`id-day` 행은 생기지 않음) |
-| 전사(사번·비밀번호 전체) | 5분 100회 실패 → **전원** 막힘(인스턴스당 동시 경합으로 최대 8회 더) | `'login-fail:ktl:global'` |
-| 전사(이메일 로그인 전체) | 5분 100회 실패 → 이메일 로그인 전원 막힘 | `'login-fail:password:global'` |
-| 클라이언트 IP별 | IP당 10분 30회 실패(헤어핀 주소 `192.168.0.1`만 5배 150회). `LOGIN_IP_INTERNAL_CIDRS` 대역 주소는 IP 한도 없음(행이 생기지 않음), IP를 모를 때도 없음 | `'login-fail:ktl:ip:'` · `'login-fail:otp:ip:'` · `'login-fail:password:ip:'` + IP |
+| 전사(사번·비밀번호 전체) | **공인 주소에서 온** 실패 5분 100회 → 공인 주소의 요청만 막힘(인스턴스당 동시 경합으로 최대 8회 더). 사설·클러스터·모르는 주소의 실패는 관측용 별도 키에만 세고 아무도 막지 않음 | `'login-fail:ktl:global'`(차단용) · `'login-fail:ktl:global-observe'`(관측용, 해제 불필요) |
+| 전사(이메일 로그인 전체) | 공인 주소 실패 5분 100회 → 공인 주소의 이메일 로그인 막힘(사설·모르는 주소는 관측용 키에만) | `'login-fail:password:global'` · `'login-fail:password:global-observe'`(관측용) |
+| 클라이언트 IP별 | **공인 주소만** IP당 10분 30회 실패. 사설·클러스터 주소(RFC1918·127/8·169.254/16·100.64/10·::1·fc00::/7·fe80::/10, IPv4-mapped 포함)와 모르는 주소는 IP 한도 없음(행이 생기지 않음) | `'login-fail:ktl:ip:'` · `'login-fail:otp:ip:'` · `'login-fail:password:ip:'` + IP |
 | 그룹웨어 연결 실패 | 사번당 30분 10회 `unreachable` → 그 사번 막힘(실패 횟수와 별개) | `'login-unreach:ktl:id:'` · `'login-unreach:otp:id:'` (· `'login-unreach:password:id:'` — 이메일 경로는 외부 호출이 없어 실제로는 생기지 않음) |
 
 - 사번·이메일은 입력값을 NFKC 정규화 → 앞뒤 **모든 공백** 제거 → 소문자 → 앞 128자로 바꿔 키로 쓴다(예: ` AB12 ` → `ab12`).
@@ -134,7 +134,7 @@ SQL
   ```sh
   echo "SELECT count(*) FROM public.rate_limit_buckets WHERE key = 'login-fail:ktl:global' AND window_start = to_timestamp(floor(extract(epoch FROM now()) / 300) * 300) AT TIME ZONE 'UTC' AND count >= 100;" | wbs_psql -Atq -f -
   ```
-- IP: 현재 10분 창(`300`→`600`)의 count가 30 이상(헤어핀 주소는 150 이상)일 때만 막힌 상태.
+- IP: 현재 10분 창(`300`→`600`)의 count가 30 이상일 때만 막힌 상태(공인 주소에만 행이 생긴다).
 - 그다음 사용자에게 다시 로그인해 보게 한다.
 
 ## 5. 주의
@@ -145,15 +145,17 @@ SQL
 - 앱 한도는 회사 AD 계정 잠금과 별개다. AD에서 잠겼다면 이 SQL로 풀리지 않는다(그룹웨어·AD 관리자에게 요청).
 - 이 절차가 바꾸는 것은 `public.rate_limit_buckets`의 `count`·`updated_at`뿐이다. 다른 테이블은 건드리지 않는다.
 
-## 6. 배치 전제(IP 판정) — 확인 필요
+## 6. 배치 전제(주소 판정) — 기본 안전(2026-12-28 3차 결정)
 
-- 클라이언트 IP는 소켓 원격 주소(이미지의 `peer-addr-preload.cjs`)로 판정한다. 전달 헤더(`X-Forwarded-For` 오른쪽 값, 없으면 `X-Real-IP`)는
-  **소켓 상대가 `TRUSTED_PROXY_CIDRS`(tls-edge 주소)일 때만** 쓴다. 기본은 비어 있음 = 헤더를 전혀 쓰지 않음.
-  **tls-edge 주소만 정확히 넣을 수 있을 때만 설정한다. 확인 전에는 비워 두고 사번 기준 한도를 주 장치로 삼는다.**
-- IP를 모르면(preload 없음 등) 로그인을 막지 않고 IP 버킷만 건너뛴다(2026-12-28 결정 B — 이전의 503 fail closed 제거).
-- **현재 매니페스트는 NodePort + `externalTrafficPolicy: Cluster`** 다. 다른 노드로 넘길 때 SNAT하므로 소켓 주소가 노드 주소로 바뀔 수 있다. 그러면 IP 버킷(10분 30회)과 로그인 게이트 IP당 자리(4)가 **사실상 전사 공용 한도**가 된다.
-  기동 로그의 `[auth] 클라이언트 IP …` 안내와 429 발생 IP로 SNAT 주소를 확인한 뒤 `LOGIN_IP_INTERNAL_CIDRS`에 좁게 넣으면 그 주소는 IP 한도에서 빠진다(사번·이메일·전역 한도는 그대로).
-  `LOGIN_IP_INTERNAL_CIDRS`는 헤더를 믿게 하지 않는다(`TRUSTED_PROXY_CIDRS`와 별개).
-- `TRUSTED_PROXY_CIDRS`가 비어 있는 동안 https 요청은 모두 tls-edge 소켓 주소 하나로 보인다 → https 사용자 전원이 IP 버킷 하나와 게이트 IP당 자리 4개를 나눠 쓴다
-  (동시 5번째 https 로그인이 429 혼잡). 신뢰 프록시 주소가 확정될 때까지 관측한 tls-edge 소켓 주소를 `LOGIN_IP_INTERNAL_CIDRS`에 넣는다.
-- 헤어핀 5배 주소 `192.168.0.1`은 원본(.20) 망 기준값이다. 이 클러스터 망에서 맞는 주소인지 **미확인**.
+- 클라이언트 주소는 소켓 원격 주소(이미지의 `peer-addr-preload.cjs`)로 판정한다. **공인 주소에만** IP 버킷·게이트 IP당 자리·전역 차단을 건다.
+  사설·클러스터 주소이거나 주소를 모르면(preload 없음 등) IP 버킷·IP당 자리는 없고, 실패는 관측용 키 `login-fail:<scope>:global-observe`에만 세며
+  **거절에 쓰지 않는다**(공인 요청이 검사하는 `:global`과 키가 달라 사설 쪽 실패가 공인 사용자를 막지도 않는다).
+  사번·이메일 한도와 전역 동시 처리 게이트(DB 2·그룹웨어 8·대기열)는 주소와 무관하게 그대로다. 설정은 필요 없다.
+- 이유: 현재 매니페스트는 NodePort + `externalTrafficPolicy: Cluster`라 다른 노드로 넘길 때 SNAT되어 소켓 주소가 노드 주소로 바뀔 수 있고,
+  https는 tls-edge 주소 하나로 보인다. 그런 공용 주소에 IP·전역 차단을 걸면 한 사람이 전사 로그인을 막을 수 있다.
+- 원본의 헤어핀 NAT `192.168.0.1` 5배 규칙은 지웠다(사설 대역이라 원래부터 IP 한도를 받지 않음).
+- 전달 헤더(`X-Forwarded-For` 오른쪽 값, 없으면 `X-Real-IP`)는 **소켓 상대가 `TRUSTED_PROXY_CIDRS`(선택, tls-edge 주소 하나씩 `/32`·IPv6 `/128`)일 때만** 쓰고
+  그 사용자 주소로 위 판정을 다시 한다. **신뢰 프록시가 전달 헤더를 보내지 않으면 프록시 주소 자체로 판정**한다(사설이므로 주소 기준 한도 꺼짐).
+  설정 전 tls-edge가 XFF를 덮어쓰는지 확인하는 방법: `docs/tanzu-deploy.md` §1 '클라이언트 주소'.
+- 관측: 429마다 서버 로그 `[auth] 429 <throttled|busy> scope=<ktl|otp|password> source=<socket-public|socket-private|socket-unknown|trusted-proxy-xff|trusted-proxy-noheader> ip=<주소|-> ipLimits=<on|off>`
+  (사번·이메일·비밀값 없음. `TRUST_PROXY=1` 모드에서는 `source=proxy-xff|proxy-noheader` — 이 배치에서는 켜지 않는다). http·https 접속 주소 관측 절차(틀린 이메일 로그인 1회씩 → `rate_limit_buckets`의 IP 키 유무): `docs/tanzu-deploy.md` §2.

@@ -73,9 +73,11 @@ spec:
         # NodePort(:30508)는 HTTP 직접 접속도 받으므로 0(결정 D — 유지). https는 tls-edge(:31508) 경유.
         - name: COOKIE_SECURE
           value: "0"
-        # 클라이언트 IP 관련(선택, 지금은 넣지 않음 — 값 확인 전):
-        #  TRUSTED_PROXY_CIDRS     : 소켓 상대가 이 주소(tls-edge)일 때만 X-Forwarded-For/X-Real-IP를 믿는다. tls-edge 주소만 정확히 넣을 수 있을 때만 설정.
-        #  LOGIN_IP_INTERNAL_CIDRS : 이 주소(SNAT된 노드·게이트웨이)로 보이는 요청은 IP 단위 로그인 한도만 건너뛴다. 사번·이메일·전역 한도는 그대로.
+        # 클라이언트 주소: 설정 없이 기본 안전 — 소켓 주소가 사설·클러스터 대역이거나 모르면 IP 버킷·IP당 자리 없음,
+        #  전역 5분 100회는 관측만(거절 안 함). 공인 주소만 기존 한도. 사번·이메일 한도와 동시 처리 게이트는 항상 그대로.
+        #  TRUSTED_PROXY_CIDRS(선택, 지금은 넣지 않음 — 배포 후 관측·tls-edge XFF 덮어쓰기 확인 뒤 결정):
+        #    tls-edge 주소를 하나씩 /32(IPv6 /128)로만. 소켓 상대가 그 주소면 X-Forwarded-For 오른쪽 값(없으면 X-Real-IP)으로 다시 판정,
+        #    전달 헤더가 없으면 프록시 주소 자체(사설)로 판정.
         #  TRUST_PROXY=1은 켜지 않는다(NodePort 직접 요청의 XFF까지 믿게 됨). 설명: docs/tanzu-deploy.md
         - name: UPLOAD_DIR
           value: /app/uploads

@@ -79,24 +79,30 @@ describe('getClientIp — 모드 판정', () => {
     assert.equal(preload.normalizePeerAddr('::ffff:192.168.0.1'), '192.168.0.1')
     assert.equal(preload.normalizePeerAddr(undefined), '')
   })
-  it('헤어핀(192.168.0.1)·사설 주소는 면제 없이 그 주소 그대로 — client-ip.ts에 사설 대역 분기 없음', () => {
-    for (const a of ['192.168.0.1', '172.25.0.1', '10.0.0.7']) assert.equal(resolveClientIp(h({ [PEER_ADDR_HEADER]: a }), PROD, true), a)
-    assert.doesNotMatch(read('src/lib/client-ip.ts'), /192\.168|172\.(1[6-9]|2\d|3[01])\.|isPrivate|exempt/i)
+  it('판정 방식(source): 사설 소켓은 socket-private(주소는 그대로), 공인은 socket-public, 모르면 socket-unknown', () => {
+    for (const a of ['192.168.0.1', '172.25.0.1', '10.0.0.7', 'fd00::7']) assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: a }), PROD, true), { ip: a, source: 'socket-private' })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '118.10.20.30' }), PROD, true), { ip: '118.10.20.30', source: 'socket-public' })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: 'junk' }), PROD, true), { ip: null, source: 'socket-unknown' })
+    assert.deepEqual(resolveClientIp(h({ 'x-forwarded-for': '1.2.3.4' }), PROD, true), { ip: null, source: 'socket-unknown' })
+    // 대역 판정은 ip-class.ts 한 곳 — client-ip.ts에 대역 리터럴 없음
+    assert.doesNotMatch(read('src/lib/client-ip.ts'), /192\.168|172\.(1[6-9]|2\d|3[01])\.|exempt/i)
   })
 })
 
-describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS) — 소켓 상대가 tls-edge일 때만 전달 헤더(결정 B)', () => {
+describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS, 선택) — 소켓 상대가 tls-edge일 때만 전달 헤더', () => {
   const EDGE = { ...PROD, TRUSTED_PROXY_CIDRS: '10.42.7.9, ::ffff:10.42.8.0/120' }
   it('비어 있으면 전달 헤더를 전혀 쓰지 않는다(소켓 주소 그대로)', () => {
     assert.equal(isTrustedProxy('10.42.7.9', PROD), false)
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '198.51.100.7' }), PROD, true), '10.42.7.9')
   })
-  it('소켓 상대가 목록 안: XFF 오른쪽 값 → 없으면 X-Real-IP → 둘 다 없거나 이상하면 null(프록시 주소로 대신 세지 않음)', () => {
-    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, true), '198.51.100.7')
+  it('소켓 상대가 목록 안: XFF 오른쪽 값 → 없으면 X-Real-IP(trusted-proxy-xff) → 둘 다 없거나 이상하면 프록시 주소로 판정(trusted-proxy-noheader, 사설이라 주소 기준 한도 꺼짐)', () => {
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, true), { ip: '198.51.100.7', source: 'trusted-proxy-xff' })
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '::ffff:10.42.8.20', 'x-forwarded-for': 'spoof, 198.51.100.9' }), EDGE, true), '198.51.100.9')
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-real-ip': '198.51.100.8' }), EDGE, true), '198.51.100.8')
-    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9' }), EDGE, true), null)
-    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': 'garbage' }), EDGE, true), null)
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9' }), EDGE, true), { ip: '10.42.7.9', source: 'trusted-proxy-noheader' })
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': 'garbage' }), EDGE, true), { ip: '10.42.7.9', source: 'trusted-proxy-noheader' })
+    // 전달 헤더의 사용자 주소가 사설이면(사내 사용자) 그 주소도 주소 기준 한도 꺼짐 — 판정은 ip-class가 다시 한다
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '192.168.10.20' }), EDGE, true), { ip: '192.168.10.20', source: 'trusted-proxy-xff' })
   })
   it('소켓 상대가 목록 밖(SNAT된 직접 요청이 노드 주소로 보여도): XFF·X-Real-IP 무시', () => {
     for (const peer of ['10.42.7.10', '10.244.0.1', '203.0.113.5']) {
@@ -114,10 +120,14 @@ describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS) — 소켓 상대가 tls-edge
   it('preload가 없으면 소켓 상대를 알 수 없으므로 전달 헤더도 쓰지 않는다(null)', () => {
     assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, false), null)
   })
-  it('LOGIN_IP_INTERNAL_CIDRS는 헤더 신뢰에 쓰이지 않는다(별개 설정)', () => {
-    const env = { ...PROD, LOGIN_IP_INTERNAL_CIDRS: '10.42.0.0/16' }
-    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), env, true), '10.42.7.9')
-    assert.doesNotMatch(read('src/lib/client-ip.ts'), /from '[^']*ip-budget'|env\.LOGIN_IP_INTERNAL_CIDRS|\[INTERNAL_CIDRS_ENV\]/)
+  it('내부 대역 설정 이름(LOGIN_IP_INTERNAL_' + 'CIDRS)은 없어졌다(3차 결정) — 코드·문서·매니페스트에 남지 않는다', () => {
+    const files = ['src/lib/client-ip.ts', 'src/lib/login-throttle.ts', 'src/lib/login-gate.ts', 'src/lib/cidr.ts', 'src/lib/ip-class.ts', 'src/instrumentation.ts', 'k8s/app.yaml', '.env.example', 'README.md', 'CLAUDE.md', 'docs/tanzu-deploy.md', 'docs/login-throttle-ops.md']
+    const name = new RegExp('LOGIN_IP_INTERNAL_' + 'CIDRS')
+    for (const f of files) assert.doesNotMatch(read(f), name, f)
+  })
+  it('기동 경고: TRUSTED_PROXY_CIDRS에 /32·/128이 아닌 대역을 넣으면 경고', () => {
+    assert.match(trustProxyWarning({ ...PROD, TRUSTED_PROXY_CIDRS: '10.42.7.0/24' }, true) ?? '', /\/32, IPv6 \/128\)만/)
+    assert.equal(trustProxyWarning({ ...PROD, TRUSTED_PROXY_CIDRS: '10.42.7.9, fd00::9' }, true), null)
   })
   it('기동 로그: 신뢰 프록시 안내, 잘못된 값·TRUST_PROXY=1 동시 설정 경고', () => {
     assert.match(ipSourceNotice(EDGE, true) ?? '', /신뢰 프록시\(10\.42\.7\.9\/32, 10\.42\.8\.0\/24\)/)
@@ -129,9 +139,9 @@ describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS) — 소켓 상대가 tls-edge
 describe('IP를 모를 때: 막지 않고 IP 단위 한도만 건너뛴다(결정 B — 503 fail closed 제거)', () => {
   it('production + preload 없음 + TRUST_PROXY 없음 → IP null, 기동 경고(503 언급 없음)', () => {
     assert.equal(ipSourceMissing(PROD, false), true)
-    assert.equal(resolveClientIp(h({ [PEER_ADDR_HEADER]: '1.2.3.4' }), PROD, false), null)
+    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '1.2.3.4' }), PROD, false), { ip: null, source: 'socket-unknown' })
     const w = trustProxyWarning(PROD, false) ?? ''
-    assert.match(w, /IP 단위 로그인 한도 없이 동작/)
+    assert.match(w, /주소 기준 한도\(IP 버킷·IP당 자리·전역 차단\) 없이 동작/)
     assert.doesNotMatch(w, /503/)
     assert.equal(ipSourceNotice(PROD, false), null)
   })
@@ -139,13 +149,13 @@ describe('IP를 모를 때: 막지 않고 IP 단위 한도만 건너뛴다(결�
     assert.equal(ipSourceMissing(PROD, true), false)
     assert.equal(ipSourceMissing(PROXY, false), false)
     assert.equal(trustProxyWarning(PROD, true), null)
-    assert.equal(resolveClientIp(h({}), { NODE_ENV: 'development' }, false), null)
+    assert.deepEqual(resolveClientIp(h({}), { NODE_ENV: 'development' }, false), { ip: null, source: 'socket-unknown' })
     assert.match(ipSourceNotice(PROD, true) ?? '', /소켓 원격 주소/)
   })
   it('무인증 로그인 처리 3개(사번·OTP·이메일)는 모두 resolveClientIp를 거치고, IP 때문에 503을 내지 않는다', () => {
     const s = read('src/lib/auth-handlers.ts')
     assert.match(s, /return resolveClientIp\(req\.headers,/)
-    assert.equal((s.match(/const ip = ipOf\(req, deps\)/g) ?? []).length, 3)
+    assert.equal((s.match(/const info = ipOf\(req, deps\)/g) ?? []).length, 3)
     assert.doesNotMatch(s, /getClientIp\(|CLIENT_IP_UNAVAILABLE/)
   })
 })

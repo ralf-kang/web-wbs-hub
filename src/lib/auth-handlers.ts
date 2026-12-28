@@ -24,12 +24,13 @@ import {
   PENDING_INVALID_MESSAGE,
   UPSTREAM_UNREACHABLE_MESSAGE,
 } from './auth-messages'
-import { peerAddrHookInstalled, resolveClientIp } from './client-ip'
+import { peerAddrHookInstalled, resolveClientIp, type ClientIpInfo } from './client-ip'
 import { normalizeEmail } from './email'
+import { isPublicIp } from './ip-class'
 import { verifyCredentials as ktlVerifyCredentials, verifyOtp as ktlVerifyOtp, type UpstreamResult } from './ktl'
 import { PENDING_COOKIE, PENDING_COOKIE_PATH, PENDING_TTL_SECONDS, matchPendingLoginId, signPendingToken } from './ktl-pending'
 import { normalizeEmployeeNo, type ResolveKtlUserResult } from './ktl-user'
-import { LOGIN_BUSY_MESSAGE, LOGIN_GATES, LOGIN_THROTTLE, LOGIN_THROTTLED_MESSAGE, PASSWORD_ADMIN_RULE, attemptLogin, type LoginGates } from './login-throttle'
+import { LOGIN_BUSY_MESSAGE, LOGIN_GATES, LOGIN_THROTTLE, LOGIN_THROTTLED_MESSAGE, PASSWORD_ADMIN_RULE, attemptLogin, type LoginGates, type LoginScope } from './login-throttle'
 import { checkJsonSameOrigin } from './request-guard'
 import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, shouldUseSecureCookie, signSessionToken } from './session'
 
@@ -108,12 +109,22 @@ export function ktlKeyConfigured(env: Env): boolean {
   return !!env.KTL_AUTH_AES_KEY?.trim()
 }
 
-function ipOf(req: AuthRequest, deps: AuthDeps): string | null {
+function ipOf(req: AuthRequest, deps: AuthDeps): ClientIpInfo {
   return resolveClientIp(req.headers, deps.env ?? process.env, deps.hookInstalled ?? peerAddrHookInstalled())
 }
 
-const throttleResult = (kind: 'busy' | 'throttled', cookies: CookieSpec[] = []) =>
-  err(429, kind === 'busy' ? LOGIN_BUSY_MESSAGE : LOGIN_THROTTLED_MESSAGE, cookies)
+/**
+ * 429(한도 초과·혼잡) 한 줄 로그 — 운영 관측용(docs/tanzu-deploy.md 관측 절차). 판정된 접속자 주소·판정 방식·공인 여부·경로만.
+ * 사번·이메일·비밀번호·OTP·토큰은 넣지 않는다.
+ */
+export function throttleLogLine(kind: 'busy' | 'throttled', scope: LoginScope, info: ClientIpInfo): string {
+  return `[auth] 429 ${kind} scope=${scope} source=${info.source} ip=${info.ip ?? '-'} ipLimits=${isPublicIp(info.ip) ? 'on' : 'off'}`
+}
+
+function throttleResult(kind: 'busy' | 'throttled', scope: LoginScope, info: ClientIpInfo, cookies: CookieSpec[] = []): AuthResult {
+  console.warn(throttleLogLine(kind, scope, info))
+  return err(429, kind === 'busy' ? LOGIN_BUSY_MESSAGE : LOGIN_THROTTLED_MESSAGE, cookies)
+}
 
 // ── ① 임직원 1단계: 사번·그룹웨어 비밀번호 ───────────────────────────────────────
 const KtlLoginBody = z.object({
@@ -132,16 +143,16 @@ export async function handleKtlLogin(req: AuthRequest, deps: AuthDeps): Promise<
   // 사번 형식이 아니면('@'·공백·제어문자) 그룹웨어 호출·한도 예약 전에 거부(입력 검사)
   if (!normalizeEmployeeNo(body.data.loginId)) return err(400, '사원번호 형식이 올바르지 않습니다.')
 
-  const ip = ipOf(req, deps)
+  const info = ipOf(req, deps)
 
   const verify = deps.verifyCredentials ?? ktlVerifyCredentials
   try {
     // 예약(원자적 증가) 후 그룹웨어 호출 — 막힌 요청·동시에 쏜 초과 요청은 그룹웨어에 닿지 않는다.
-    const attempt = await attemptLogin(deps.db, { scope: 'ktl', id: body.data.loginId, ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'ktl', id: body.data.loginId, ip: info.ip }, async () => {
       const r = await verify(body.data.loginId, body.data.password)
       return { outcome: r.ok ? ('ok' as const) : r.kind, value: r }
-    }, { gates: deps.gates ?? LOGIN_GATES, env })
-    if (attempt.kind !== 'done') return throttleResult(attempt.kind)
+    }, { gates: deps.gates ?? LOGIN_GATES })
+    if (attempt.kind !== 'done') return throttleResult(attempt.kind, 'ktl', info)
     const r = attempt.value
     if (!r.ok) {
       // 거부는 고정 문구(그룹웨어 메시지 노출 금지). 연결 실패는 실패 횟수에 넣지 않는다(연결 실패 상한에만 1).
@@ -174,18 +185,18 @@ export async function handleKtlOtp(req: AuthRequest, deps: AuthDeps): Promise<Au
   const pendingId = await matchPendingLoginId(req.cookie(PENDING_COOKIE), body.data.loginId)
   if (!pendingId) return err(401, PENDING_INVALID_MESSAGE)
 
-  const ip = ipOf(req, deps)
+  const info = ipOf(req, deps)
 
   const verify = deps.verifyOtp ?? ktlVerifyOtp
   try {
-    const attempt = await attemptLogin(deps.db, { scope: 'otp', id: pendingId, ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'otp', id: pendingId, ip: info.ip }, async () => {
       const r = await verify(pendingId, body.data.otp)
       return { outcome: r.ok ? ('ok' as const) : r.kind, value: r }
-    }, { gates: deps.gates ?? LOGIN_GATES, env })
+    }, { gates: deps.gates ?? LOGIN_GATES })
     // 혼잡은 이 사용자의 한도와 무관 — pending을 지우면 공격 부하만으로 정상 사용자가 1단계로 밀려난다(유지).
-    if (attempt.kind === 'busy') return throttleResult('busy')
+    if (attempt.kind === 'busy') return throttleResult('busy', 'otp', info)
     // 한도 초과는 pending도 지워 처음부터 다시(비밀번호 단계 한도까지 다시 거치게).
-    if (attempt.kind === 'throttled') return throttleResult('throttled', [clearPending(env)])
+    if (attempt.kind === 'throttled') return throttleResult('throttled', 'otp', info, [clearPending(env)])
     const r = attempt.value
     if (!r.ok) return r.kind === 'rejected' ? err(401, OTP_REJECTED_MESSAGE) : err(503, UPSTREAM_UNREACHABLE_MESSAGE)
 
@@ -247,7 +258,7 @@ export async function handlePasswordLogin(req: AuthRequest, deps: AuthDeps): Pro
   if (!body.ok) return body.res
   const email = passwordLoginKey(body.data.email)
 
-  const ip = ipOf(req, deps)
+  const info = ipOf(req, deps)
 
   if (!deps.findPasswordUser) throw new Error('findPasswordUser 미주입')
   const find = deps.findPasswordUser
@@ -258,7 +269,7 @@ export async function handlePasswordLogin(req: AuthRequest, deps: AuthDeps): Pro
   const adminKey = adminEmailKey(env)
   const rule = adminKey !== null && email === adminKey ? PASSWORD_ADMIN_RULE : LOGIN_THROTTLE.password
   try {
-    const attempt = await attemptLogin(deps.db, { scope: 'password', id: email, ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'password', id: email, ip: info.ip }, async () => {
       // 사용자 조회도 로그인 경로의 DB 작업 — DB 게이트 안에서(버리지 않고 줄 맨 앞, 동시 DB 작업 상한 유지).
       const user = await gates.db.runPriority(() => find(email))
       // 없는 계정·비밀번호 없는 계정(KTL 전용)·비활성 계정·사번 연결 계정(관리자 예외 제외)·틀린 비밀번호를
@@ -267,8 +278,8 @@ export async function handlePasswordLogin(req: AuthRequest, deps: AuthDeps): Pro
       const match = await verify(body.data.password, hash)
       const ok = !!user && !!user.passwordHash && user.isActive && match && passwordLoginAllowed(user, adminKey)
       return { outcome: ok ? ('ok' as const) : ('rejected' as const), value: ok ? user!.id : null }
-    }, { gates, rule, env })
-    if (attempt.kind !== 'done') return throttleResult(attempt.kind)
+    }, { gates, rule })
+    if (attempt.kind !== 'done') return throttleResult(attempt.kind, 'password', info)
     if (attempt.outcome !== 'ok' || !attempt.value) return err(401, PASSWORD_REJECTED_MESSAGE)
 
     const token = await signSessionToken({ userId: attempt.value })

@@ -5,8 +5,10 @@
  */
 import { before, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { hashPassword } from '../src/lib/auth'
-import { handleKtlLogin, handleKtlOtp, handlePasswordLogin, type AuthDeps, type AuthRequest, type AuthResult, type PasswordUserRow } from '../src/lib/auth-handlers'
+import { handleKtlLogin, handleKtlOtp, handlePasswordLogin, throttleLogLine, type AuthDeps, type AuthRequest, type AuthResult, type PasswordUserRow } from '../src/lib/auth-handlers'
 import { KTL_REJECTED_MESSAGE, KTL_UNAVAILABLE_MESSAGE, OTP_REJECTED_MESSAGE, PASSWORD_REJECTED_MESSAGE } from '../src/lib/auth-messages'
 import { PEER_ADDR_HEADER } from '../src/lib/client-ip'
 import type { UpstreamResult } from '../src/lib/ktl'
@@ -300,14 +302,29 @@ describe('POST /api/auth/login — 이메일·비밀번호(같은 수준의 한�
     assert.equal(r.status, 200)
   })
 
-  it('결정 B: 소켓 상대가 TRUSTED_PROXY_CIDRS(tls-edge)이면 X-Forwarded-For 사용자 주소로 IP 버킷, 아니면 XFF 무시(소켓 주소)', async () => {
+  it('소켓 상대가 TRUSTED_PROXY_CIDRS(tls-edge)이면 X-Forwarded-For 사용자 주소(공인)로 IP 버킷, 아니면 XFF 무시(소켓 주소 — 사설이라 IP 버킷 없음)', async () => {
     const env = { ...DEV, NODE_ENV: 'production', TRUSTED_PROXY_CIDRS: '10.20.30.40' }
     const via = (peer: string, xff: string) => req({ email: 'nobody@example.com', password: 'x' }, { headers: { [PEER_ADDR_HEADER]: peer, 'x-forwarded-for': xff } })
     await handlePasswordLogin(via('10.20.30.40', '198.51.100.7'), pdeps({ env, hookInstalled: true }))
     assert.equal(fake.sum('login-fail:password:ip:198.51.100.7|'), 1)
     await handlePasswordLogin(via('10.20.30.41', '198.51.100.8'), pdeps({ env, hookInstalled: true }))
     assert.equal(fake.sum('login-fail:password:ip:198.51.100.8|'), 0)
-    assert.equal(fake.sum('login-fail:password:ip:10.20.30.41|'), 1)
+    assert.equal(fake.sum('login-fail:password:ip:10.20.30.41|'), 0)
+    assert.equal(fake.sum('login-fail:password:ip:'), 1)
+    // 신뢰 프록시인데 전달 헤더가 없으면 프록시 주소(사설)로 판정 → IP 버킷 없음
+    await handlePasswordLogin(req({ email: 'nobody@example.com', password: 'x' }, { headers: { [PEER_ADDR_HEADER]: '10.20.30.40' } }), pdeps({ env, hookInstalled: true }))
+    assert.equal(fake.sum('login-fail:password:ip:'), 1)
+  })
+  it('429 로그 줄: 판정 주소·방식만 남고 사번·이메일은 남지 않는다', () => {
+    const line = throttleLogLine('throttled', 'password', { ip: '198.51.100.7', source: 'trusted-proxy-xff' })
+    assert.match(line, /^\[auth\] 429 throttled scope=password source=trusted-proxy-xff ip=198\.51\.100\.7 ipLimits=on$/)
+    assert.match(throttleLogLine('busy', 'ktl', { ip: '10.0.0.1', source: 'socket-private' }), /source=socket-private ip=10\.0\.0\.1 ipLimits=off/)
+    assert.match(throttleLogLine('throttled', 'otp', { ip: null, source: 'socket-unknown' }), /source=socket-unknown ip=- ipLimits=off/)
+    const src = readFileSync(join(process.cwd(), 'src/lib/auth-handlers.ts'), 'utf8')
+    const at = src.indexOf('export function throttleLogLine')
+    const body = src.slice(src.indexOf('{', at), src.indexOf('\n}', at))
+    // 함수 본문은 info(주소·방식)·kind·scope만 쓴다
+    assert.doesNotMatch(body, /loginId|email|employeeNo|tid|body\./)
   })
 
   describe('OTP 우회 차단 — 사번 연결 계정은 이메일 로그인 거부(시스템 관리자 예외 하나)', () => {

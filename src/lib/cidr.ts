@@ -1,7 +1,6 @@
 /**
- * 쉼표 구분 CIDR 목록 파서(이 저장소 고유, 원본에 없음). 두 설정이 같이 쓴다 — 개념은 서로 다르다:
- *  - LOGIN_IP_INTERNAL_CIDRS (src/lib/ip-budget.ts): 이 주소에서 온 요청은 **IP 단위 로그인 한도만** 건너뛴다(SNAT 대비).
- *  - TRUSTED_PROXY_CIDRS      (src/lib/client-ip.ts): 소켓 상대가 이 주소(tls-edge)일 때만 X-Forwarded-For·X-Real-IP를 믿는다.
+ * 쉼표 구분 CIDR 목록 파서(이 저장소 고유, 원본에 없음). 쓰는 곳: TRUSTED_PROXY_CIDRS(src/lib/client-ip.ts) — 소켓 상대가 이 주소(tls-edge)일 때만
+ * X-Forwarded-For·X-Real-IP를 믿는다. 운영 안내는 /32(IPv6 /128)만(docs/tanzu-deploy.md). canonicalIp는 src/lib/ip-class.ts도 쓴다.
  * 형식: IPv4·IPv6·IPv4-mapped IPv6(`::ffff:a.b.c.d/96+n` → IPv4 /n), 접두 생략 = 단일 주소.
  * 잘못된 값·너무 넓은 접두(IPv4 /8 미만, IPv6 /32 미만, ::ffff:0:0/96 전체를 덮는 IPv6 — 예: 0.0.0.0/0, ::/32)는 무시하고 invalid로 돌려준다(기동 로그 경고용).
  */
@@ -146,4 +145,17 @@ export function cachedCidrList(): (raw: string | undefined) => CidrList {
     if (!cache || cache.raw !== raw) cache = { raw, parsed: parseCidrList(raw) }
     return cache.parsed
   }
+}
+
+/**
+ * 주소 정규화: IPv4는 그대로, IPv4-mapped IPv6(`::ffff:a.b.c.d`, `::ffff:0a00:1`, 전체 표기 포함)는 IPv4로, 그 밖 IPv6는 소문자.
+ * IP가 아니면 null.
+ */
+export function canonicalIp(ip: string | null | undefined): string | null {
+  if (!ip) return null
+  const a = ip.trim()
+  if (isIPv4(a)) return a
+  const bytes = ipv6Bytes(a)
+  if (!bytes) return null
+  return mappedToV4(bytes) ?? a.toLowerCase()
 }

@@ -19,11 +19,12 @@
  *    전역·IP 행은 사번 트랜잭션 밖에서 단일 UPDATE로만 건드리므로 서로 다른 사번이 한 행을 두고 줄 서지 않는다.
  *    프로세스 내 게이트가 로그인 경로의 동시 DB 작업 수를 고정한다(./login-gate.ts).
  *  - 클라이언트 IP: 소켓 원격 주소(preload), 소켓 상대가 TRUSTED_PROXY_CIDRS(tls-edge)면 전달 헤더, 또는 TRUST_PROXY=1의 XFF(src/lib/client-ip.ts).
- *    모르면 IP 버킷은 건너뛴다. LOGIN_IP_INTERNAL_CIDRS 대역(SNAT 주소)도 IP 버킷·게이트 IP당 자리를 건너뛴다(src/lib/ip-budget.ts).
+ *    판정된 주소가 공인일 때만 IP 버킷·게이트 IP당 자리·전역 차단을 켠다. 사설·클러스터 대역·주소 불명이면 IP 버킷·IP당 자리 없음,
+ *    전역은 관찰용 계수만(src/lib/ip-class.ts, 2026-12-28 3차 결정 — 기본 설정만으로 한 사람이 전원을 막지 못하게).
  */
 import type { PrismaClient } from '@prisma/client'
 import { ConcurrencyGate, type GateOptions } from './login-gate'
-import { ipBudget, isInternalIp } from './ip-budget'
+import { isPublicIp } from './ip-class'
 import { consumeRateLimit, decrementBucket, incrementBucket, maybeCleanup, peekBucket } from './rate-limit'
 import { dbClock, shortLockTimeout, tryAdvisoryXactLock } from './locks'
 
@@ -71,7 +72,7 @@ const DAY = 86400
  *    Prisma 기본 커넥션 풀은 "물리 CPU×2+1"(최소 3)이므로 1코어에서도 다른 화면용 커넥션이 최소 1개 남는다.
  *    예약 1회는 짧은 쿼리 몇 개(수 ms)라 2개로도 초당 수백 건을 처리한다. 꽉 차면 1초까지 메모리에서 기다리고(커넥션을 쥐지 않음),
  *    그래도 못 들어가면 busy(429). 결과 반영(환불·사후 계수)만은 버리지 않고 줄 맨 앞에서 기다린다(runPriority).
- *  - 대기열 256·IP당 4(헤어핀 NAT 주소는 IP 단위 예산 승수로 20 — 사내 여러 명이 한 주소, 전체 자리는 그대로): 클라이언트 하나는 자리 4개만 쥐므로, 게이트 전체(8+256)를 채워 정상 로그인을 밀어내려면 공격자가
+ *  - 대기열 256·IP당 4(공인 주소에만 — 사설·클러스터 대역·주소 불명은 IP당 상한 없음, src/lib/ip-class.ts): 클라이언트 하나는 자리 4개만 쥐므로, 게이트 전체(8+256)를 채워 정상 로그인을 밀어내려면 공격자가
  *    IP 66개 이상을 동시에 써야 한다(실측: 대기열 32일 때는 IP 10개로 정상 로그인 79/80이 busy). 대기는 메모리의 Promise뿐이고,
  *    대기 중인 공격 요청은 대부분 DB에서 수 ms 만에 한도 초과로 끝나므로 줄이 길어도 정상 요청의 대기는 짧다.
  *  - upstream: 예약부터 그룹웨어 응답·사후 계수까지 동시에 8개까지(커넥션은 쥐지 않는다). 전역·IP 사후 계수의 초과분 상한이자,
@@ -115,15 +116,23 @@ export function throttleId(id: string): string {
   return id.normalize('NFKC').trim().toLowerCase().slice(0, 128)
 }
 
-type BucketKey = { key: string; limit: number; windowSec: number; rolling?: boolean }
+type BucketKey = { key: string; limit: number; windowSec: number; rolling?: boolean; observeOnly?: boolean }
 
-/** 전역·IP 버킷(사후 계수). 순서 = 전역 → IP. */
+/**
+ * 전역·IP 버킷(사후 계수). 순서 = 전역 → IP. ip = **공인** 접속자 주소(attemptLogin이 판정, 아니면 null).
+ *  - 공인 주소: 전역(5분 100회)·IP(10분 30회) 모두 선검사·사후 계수(기존 값 그대로).
+ *  - 사설·클러스터 대역·주소 불명(ip null): IP 버킷 없음, 전역은 **관찰용 별도 키** `login-fail:<scope>:global-observe`에만 센다
+ *    (선검사 없음 — observeOnly). 공인 요청이 선검사하는 `:global`과 키를 나눠, 사설 쪽 실패가 공인 사용자의 전역 차단도 만들지 못하게 한다.
+ *    한 사람이 SNAT·프록시 주소 뒤에서 101회 틀려 전사 로그인을 막지 못하게(2026-12-28 3차 결정). 식별자 한도는 그대로.
+ */
 function wideKeys(scope: LoginScope, ip: string | null, r: Rule): BucketKey[] {
   const out: BucketKey[] = []
-  if (r.globalFails && r.globalWindowSec) out.push({ key: `login-fail:${scope}:global`, limit: r.globalFails, windowSec: r.globalWindowSec })
-  // IP 버킷만 헤어핀 승수(ipBudget) — 전역·식별자 버킷에는 곱하지 않는다.
-  // 클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS)은 attemptLogin이 ip를 null로 바꿔 넘기므로 여기 오지 않는다.
-  if (ip) out.push({ key: `login-fail:${scope}:ip:${ip}`, limit: ipBudget(r.ipFails, ip), windowSec: r.ipWindowSec })
+  if (r.globalFails && r.globalWindowSec) {
+    out.push(ip === null
+      ? { key: `login-fail:${scope}:global-observe`, limit: r.globalFails, windowSec: r.globalWindowSec, observeOnly: true }
+      : { key: `login-fail:${scope}:global`, limit: r.globalFails, windowSec: r.globalWindowSec })
+  }
+  if (ip) out.push({ key: `login-fail:${scope}:ip:${ip}`, limit: r.ipFails, windowSec: r.ipWindowSec })
   return out
 }
 
@@ -162,6 +171,7 @@ async function reserveOnce(db: PrismaClient, scope: LoginScope, id: string, ip: 
   // 1) 전역·IP는 읽기로만 선검사(쓰기 없음 — 이미 찼으면 사번 행도 만들지 않는다).
   const appNow = new Date()
   for (const k of wideKeys(scope, ip, rule)) {
+    if (k.observeOnly) continue // 관찰용(사설·주소 불명 출처의 전역 계수) — 거부 판정에 쓰지 않는다
     if ((await peekBucket(db, k.key, k.windowSec, appNow)) >= k.limit) return { kind: 'throttled' }
   }
   // 2) 사번 단위 잠금(기다리지 않음) 안에서 DB 시각으로 창을 정하고 식별자 버킷을 예약한다.
@@ -254,8 +264,6 @@ export type LoginAttemptResult<T> =
 export interface AttemptOptions {
   /** 규칙 덮어쓰기(창 길이·한도). 운영에서는 관리자 예외(PASSWORD_ADMIN_RULE)에만 쓴다. 그 밖은 시험용. */
   rule?: Rule
-  /** 설정 env(LOGIN_IP_INTERNAL_CIDRS 판정). 라우트는 deps.env를 넘긴다. 기본 process.env. */
-  env?: Record<string, string | undefined>
   /** 시험용 게이트 주입. */
   gates?: LoginGates
 }
@@ -271,9 +279,10 @@ export async function attemptLogin<T>(
   opts: AttemptOptions = {},
 ): Promise<LoginAttemptResult<T>> {
   const { scope, id } = input
-  // IP 단위 한도(IP 버킷·게이트 IP당 자리)에 쓸 주소. 클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS, SNAT 주소)이면 null —
-  // IP를 모를 때와 똑같이 IP 단위 한도만 건너뛴다(식별자·전역 한도는 그대로). 판정은 여기 한 곳에서만 한다.
-  const ip = input.ip !== null && !isInternalIp(input.ip, opts.env ?? process.env) ? input.ip : null
+  // 주소 기준 한도(IP 버킷·게이트 IP당 자리·전역 차단)는 **공인 주소일 때만** 켠다(src/lib/ip-class.ts — 기본 설정만으로 안전).
+  // 사설·클러스터 대역·주소 불명이면 null: IP 버킷·IP당 자리 없음, 전역은 관찰용 계수만. 식별자 한도·게이트 전체 자리는 그대로.
+  // input.ip는 src/lib/client-ip.ts가 판정한 접속자 주소(신뢰 프록시면 전달 헤더의 사용자 주소, 헤더가 없으면 프록시 주소).
+  const ip = isPublicIp(input.ip) ? input.ip : null
   const rule = opts.rule ?? LOGIN_THROTTLE[scope]
   const gates = opts.gates ?? LOGIN_GATES
   const g = await gates.upstream.run(ip, async (): Promise<LoginAttemptResult<T>> => {

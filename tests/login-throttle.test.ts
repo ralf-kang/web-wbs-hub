@@ -8,9 +8,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { ConcurrencyGate } from '../src/lib/login-gate'
-import { HAIRPIN_IP_BUDGET_MULTIPLIER, HAIRPIN_NAT_ADDR, INTERNAL_CIDRS_ENV, internalCidrsNotice, ipBudget, isInternalIp, parseInternalCidrs } from '../src/lib/ip-budget'
+import { parseCidrList as parseInternalCidrs, canonicalIp } from '../src/lib/cidr'
+import { NON_PUBLIC_RANGES, isPublicIp } from '../src/lib/ip-class'
 import { LOGIN_GATE_OPTIONS, LOGIN_THROTTLE, attemptLogin, throttleHooks, throttleId, type LoginScope, type Rule } from '../src/lib/login-throttle'
-import { createFakeDb, withEnv } from './helpers/fake-db'
+import { createFakeDb } from './helpers/fake-db'
 
 const root = path.resolve(__dirname, '..', '..')
 const fake = createFakeDb()
@@ -27,6 +28,8 @@ async function tryAs(scope: LoginScope, id: string, now: Date | null, outcome: O
 }
 const fail = (scope: LoginScope, id: string, now: Date) => tryAs(scope, id, now, 'rejected')
 const has = (prefix: string) => [...buckets.keys()].some((k) => k.startsWith(prefix))
+/** 서로 다른 공인 주소(문서용 TEST-NET-3 203.0.113.0/24 + 그 이웃 대역) */
+const pubIp = (i: number) => `203.0.${113 + Math.floor(i / 250)}.${(i % 250) + 1}`
 const valueOf = (prefix: string) => [...buckets.entries()].find(([k]) => k.startsWith(prefix))?.[1]
 
 describe('한도 값(기준 §4.2 숫자 그대로)', () => {
@@ -106,12 +109,15 @@ describe('로그인 실패 제한(서비스)', () => {
     assert.equal(has('login-fail:ktl:global|'), false)
     fake.reset()
     let allowed = 0
-    for (let i = 0; i < 300; i++) if (await fail('ktl', `rand${i}`, now)) allowed++
+    // 전역 차단은 공인 주소에서만 — 서로 다른 공인 주소 300개(각 1회)
+    for (let i = 0; i < 300; i++) if (await tryAs('ktl', `rand${i}`, now, 'rejected', pubIp(i))) allowed++
     assert.equal(allowed, LOGIN_THROTTLE.ktl.globalFails)
-    assert.ok(buckets.size <= 1 + 2 * LOGIN_THROTTLE.ktl.globalFails!)
     assert.equal([...buckets.keys()].some((k) => k.includes(':rand299|')), false)
     // 이메일 경로의 전역은 사번 경로와 별도 버킷
-    assert.equal(await fail('password', 'a@example.com', now), true)
+    assert.equal(await tryAs('password', 'a@example.com', now, 'rejected', pubIp(999)), true)
+    // 사설·주소 불명 출처는 같은 상태에서도 전역에 막히지 않는다(관찰용 계수만)
+    assert.equal(await tryAs('ktl', 'priv-ok', now, 'rejected', '10.1.2.3'), true)
+    assert.equal(await tryAs('ktl', 'null-ok', now, 'rejected', null), true)
   })
 
   it('IP 버킷: IP당 10분 30회 실패, 다른 IP는 영향 없음', async () => {
@@ -177,65 +183,10 @@ describe('로그인 실패 제한(서비스)', () => {
         assert.equal(r.kind, 'done')
       }
       assert.equal(has('login-fail:ktl:global|'), false)
+      assert.equal(has('login-fail:ktl:global-observe|'), false)
     } finally {
       Object.assign(throttleHooks, orig)
       console.error = err
-    }
-  })
-})
-
-describe('헤어핀 NAT(192.168.0.1) — IP 단위 한도만 5배', () => {
-  const HAIRPIN = '192.168.0.1'
-  const OTHER = '203.0.113.50'
-  beforeEach(() => {
-    fake.reset()
-    knobs.clock = () => new Date('2026-12-27T01:00:00Z')
-  })
-  const countUntilBlocked = async (ip: string, prefix: string, scope: LoginScope, rule?: Rule) => {
-    let n = 0
-    while (n < 1000 && (await tryAs(scope, `${prefix}${n}`, null, 'rejected', ip, rule))) n++
-    return n
-  }
-
-  it('ipBudget: 정확히 그 주소만 5배', () => {
-    assert.equal(HAIRPIN_NAT_ADDR, HAIRPIN)
-    assert.equal(HAIRPIN_IP_BUDGET_MULTIPLIER, 5)
-    assert.equal(ipBudget(30, HAIRPIN), 150)
-    for (const ip of [OTHER, null, '192.168.0.10']) assert.equal(ipBudget(30, ip), 30)
-  })
-  it('IP 버킷: OTP 30 vs 150, 사번(전역 해제 규칙) 30 vs 150', async () => {
-    assert.equal(await countUntilBlocked(OTHER, 'o-other-', 'otp'), 30)
-    assert.equal(await countUntilBlocked(HAIRPIN, 'o-hair-', 'otp'), 150)
-    const noGlobal = { ...LOGIN_THROTTLE.ktl, globalFails: undefined, globalWindowSec: undefined }
-    assert.equal(await countUntilBlocked(OTHER, 'k-other-', 'ktl', noGlobal), 30)
-    assert.equal(await countUntilBlocked(HAIRPIN, 'k-hair-', 'ktl', noGlobal), 150)
-  })
-  it('사번 한도(30분 3회)와 전역(5분 100회)에는 승수 없음', async () => {
-    let n = 0
-    while (n < 20 && (await tryAs('ktl', 'hair-emp', null, 'rejected', HAIRPIN))) n++
-    assert.equal(n, 3)
-    fake.reset()
-    knobs.clock = () => new Date('2026-12-27T01:00:00Z')
-    assert.equal(await countUntilBlocked(HAIRPIN, 'g-hair-', 'ktl'), 100)
-  })
-  it('게이트 IP당 자리도 5배: 헤어핀 동시 20명 통과, 다른 IP는 4명', async () => {
-    const burst = async (ip: string, n: number) => {
-      const g = freshGates()
-      const res = await Promise.all(Array.from({ length: n }, (_, i) => attemptLogin(db, { scope: 'ktl', id: `${ip}-u${i}`, ip }, async () => (await sleep(30), { outcome: 'ok' as const, value: null }), { gates: g })))
-      return res.filter((r) => r.kind === 'done').length
-    }
-    assert.equal(await burst(HAIRPIN, 20), 20)
-    assert.equal(await burst(OTHER, 20), 4)
-  })
-  it('특권 없음: 주소 리터럴은 ip-budget.ts 한 곳, ip-budget 사용처는 한도 모듈뿐, 가드·세션·권한은 IP를 보지 않는다', () => {
-    const walk = (d: string): string[] => fs.readdirSync(path.join(root, d), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${d}/${e.name}`) : [`${d}/${e.name}`]))
-    const src = walk('src').filter((f) => /\.(ts|tsx)$/.test(f))
-    const read = (f: string) => fs.readFileSync(path.join(root, f), 'utf8')
-    assert.deepEqual(src.filter((f) => read(f).includes('192.168.0.1')), ['src/lib/ip-budget.ts'])
-    // instrumentation.ts는 기동 안내 문구(internalCidrsNotice)만 쓴다
-    assert.deepEqual(src.filter((f) => /(from |import\()'[^']*ip-budget'/.test(read(f))).sort(), ['src/instrumentation.ts', 'src/lib/login-gate.ts', 'src/lib/login-throttle.ts'])
-    for (const f of ['src/server/auth-guard.ts', 'src/proxy.ts', 'src/lib/permissions.ts', 'src/lib/session.ts', 'src/lib/ktl-user.ts']) {
-      assert.doesNotMatch(read(f), /getClientIp|resolveClientIp|ip-budget|x-forwarded-for|peer-addr|192\.168/i, f)
     }
   })
 })
@@ -254,23 +205,7 @@ describe('운영 문서(docs/login-throttle-ops.md) ↔ 코드 키 일치', () =
   })
 })
 
-describe('클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS) — IP 단위 한도 제외(SNAT 대비)', () => {
-  const INTERNAL = '10.244.1.7'
-  const OTHER = '203.0.113.50'
-  let restore: () => void = () => {}
-  beforeEach(() => {
-    restore()
-    restore = withEnv({ [INTERNAL_CIDRS_ENV]: '10.244.0.0/16, ::ffff:172.16.0.0/108' })
-    fake.reset()
-    knobs.clock = () => new Date('2026-12-27T01:00:00Z')
-  })
-  const noGlobal = { ...LOGIN_THROTTLE.ktl, globalFails: undefined, globalWindowSec: undefined }
-  const countUntilBlocked = async (ip: string, prefix: string, scope: LoginScope, rule?: Rule, cap = 200) => {
-    let n = 0
-    while (n < cap && (await tryAs(scope, `${prefix}${n}`, null, 'rejected', ip, rule))) n++
-    return n
-  }
-
+describe('TRUSTED_PROXY_CIDRS 목록 파서(src/lib/cidr.ts) — 넓은 대역·IPv6 표기 우회 차단', () => {
   it('CIDR 파싱: IPv4·IPv6·IPv4-mapped IPv6, 접두 생략 = 단일 주소, 잘못된 값·너무 넓은 접두는 무시', () => {
     const p = parseInternalCidrs(' 10.244.0.0/16 ,192.168.0.1, ::ffff:172.16.0.0/108, FD00::/48, bogus, 10.0.0.0/33, 0.0.0.0/0, 10.0.0.0/7, ::/0, ::ffff:1.2.3.4/80, 10.1.2.3/abc, 300.1.1.1/8,,')
     assert.deepEqual(p.valid, ['10.244.0.0/16', '192.168.0.1/32', '172.16.0.0/12', 'fd00::/48'])
@@ -297,53 +232,79 @@ describe('클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS) — IP 단위 한�
     // IPv4 /8 규칙에 걸리는 mapped 표기(/103 = IPv4 /7)는 무효, mapped 밖의 IPv6는 /32 규칙 그대로
     assert.deepEqual(parseInternalCidrs('::ffff:0a00:0/103, 2001:db8::/32, 2001:db8::/31').invalid, ['::ffff:0a00:0/103', '2001:db8::/31'])
   })
-  it('비어 있으면 기존 동작(아무 주소도 제외 안 함), 안내 문구 없음', () => {
-    const empty = parseInternalCidrs(undefined)
-    assert.deepEqual([empty.valid, empty.invalid, empty.contains('10.0.0.1')], [[], [], false])
-    assert.equal(internalCidrsNotice({}), null)
-    assert.equal(isInternalIp('10.244.1.7', {}), false)
-    assert.equal(isInternalIp('10.244.1.7'), true)
-    assert.equal(isInternalIp(null), false)
-    assert.match(internalCidrsNotice({ [INTERNAL_CIDRS_ENV]: '10.244.0.0/16,nope' })!, /10\.244\.0\.0\/16.*무시한 값 = nope/)
-  })
-  it('내부 대역 IP: IP 버킷을 만들지 않고 IP 한도에 걸리지 않는다(전역 해제 규칙으로 200명까지 통과), 외부 IP는 기존대로 30', async () => {
-    assert.equal(await countUntilBlocked(INTERNAL, 'k-in-', 'ktl', noGlobal), 200)
-    assert.equal(has('login-fail:ktl:ip:'), false)
-    assert.equal(await countUntilBlocked('::ffff:172.16.5.5', 'k-in6-', 'ktl', noGlobal), 200)
-    assert.equal(await countUntilBlocked(OTHER, 'k-out-', 'ktl', noGlobal), 30)
-    assert.equal(valueOf(`login-fail:ktl:ip:${OTHER}|`), 30)
-  })
-  it('내부 대역 IP도 사번 한도(30분 3회)와 전역(5분 100회)은 그대로', async () => {
-    let n = 0
-    while (n < 20 && (await tryAs('ktl', 'in-emp', null, 'rejected', INTERNAL))) n++
-    assert.equal(n, 3)
+})
+
+describe('주소 분류 — 공인 주소에만 주소 기준 한도(3차 결정 1·2, src/lib/ip-class.ts)', () => {
+  beforeEach(() => {
     fake.reset()
     knobs.clock = () => new Date('2026-12-27T01:00:00Z')
-    assert.equal(await countUntilBlocked(INTERNAL, 'g-in-', 'ktl'), 100)
   })
-  it('판정 env는 호출측이 넘긴 값(opts.env — 라우트의 deps.env)을 쓴다', async () => {
-    restore()
-    restore = withEnv({ [INTERNAL_CIDRS_ENV]: undefined })
-    const run = (env?: Record<string, string>) => attemptLogin(db, { scope: 'ktl', id: `env-${Math.random()}`, ip: INTERNAL }, async () => ({ outcome: 'rejected' as const, value: null }), { gates: freshGates(), env })
-    await run({ [INTERNAL_CIDRS_ENV]: '10.244.0.0/16' })
-    assert.equal(has('login-fail:ktl:ip:'), false)
-    await run()
-    assert.equal(valueOf(`login-fail:ktl:ip:${INTERNAL}|`), 1)
+  const countUntilBlocked = async (ip: string | null, prefix: string, scope: LoginScope, rule?: Rule, cap = 200) => {
+    let n = 0
+    while (n < cap && (await tryAs(scope, `${prefix}${n}`, null, 'rejected', ip, rule))) n++
+    return n
+  }
+
+  it('isPublicIp: RFC1918·127/8·169.254/16·100.64/10·0/8·::1·::·fc00::/7·fe80::/10과 그 IPv4-mapped 표기(16진 포함)는 공인 아님, 주소 불명도 아님', () => {
+    assert.deepEqual([...NON_PUBLIC_RANGES], ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', '::/128', 'fc00::/7', 'fe80::/10'])
+    for (const ip of ['10.0.0.1', '10.255.255.255', '172.16.0.1', '172.31.255.255', '192.168.0.1', '127.0.0.1', '169.254.1.1', '100.64.0.1', '100.127.255.255', '0.0.0.0',
+      '::1', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'febf::1', '::ffff:10.1.2.3', '::ffff:a01:203', '0:0:0:0:0:ffff:192.168.0.1', '::FFFF:C0A8:1', '::ffff:7f00:1', null, '', 'garbage', '1.2.3']) {
+      assert.equal(isPublicIp(ip), false, String(ip))
+    }
+    for (const ip of ['8.8.8.8', '1.1.1.1', '172.15.255.255', '172.32.0.1', '192.169.0.1', '100.63.255.255', '100.128.0.1', '203.0.113.5', '2001:db8::1', '2606:4700::1111', 'fec0::1', '::ffff:8.8.8.8', '::ffff:808:808']) {
+      assert.equal(isPublicIp(ip), true, ip)
+    }
+    assert.equal(canonicalIp('::ffff:a01:203'), '10.1.2.3')
   })
-  it('헤어핀 주소가 내부 대역에 들면 5배가 아니라 IP 한도 자체를 건너뛴다', async () => {
-    restore()
-    restore = withEnv({ [INTERNAL_CIDRS_ENV]: '192.168.0.1' })
-    assert.equal(await countUntilBlocked('192.168.0.1', 'h-in-', 'ktl', noGlobal), 200)
+  it('사설 주소·주소 불명: IP 버킷을 만들지 않고(200명 통과), 전역은 관찰용으로만 센다(거부 없음)', async () => {
+    for (const ip of ['10.244.1.7', '192.168.0.1', '::ffff:172.16.5.5', 'fd00::5', null]) {
+      fake.reset()
+      knobs.clock = () => new Date('2026-12-27T01:00:00Z')
+      assert.equal(await countUntilBlocked(ip, 'p-', 'ktl'), 200, String(ip))
+      assert.equal(has('login-fail:ktl:ip:'), false)
+      assert.equal(valueOf('login-fail:ktl:global-observe|'), 200) // 관찰용 별도 키에는 쌓인다
+      assert.equal(has('login-fail:ktl:global|'), false) // 공인 요청이 선검사하는 전역 키는 건드리지 않는다
+    }
   })
-  it('게이트 IP당 자리: 내부 대역은 상한 없음(전체 자리만), 외부 IP는 4', async () => {
-    const burst = async (ip: string, n: number) => {
+  it('공인 주소: 기존 값 그대로 — 한 IP 30회, 서로 다른 공인 IP 전역 100회', async () => {
+    assert.equal(await countUntilBlocked('203.0.113.50', 'o-', 'otp'), 30)
+    fake.reset()
+    knobs.clock = () => new Date('2026-12-27T01:00:00Z')
+    let n = 0
+    while (n < 300 && (await tryAs('password', `g${n}`, null, 'rejected', pubIp(n)))) n++
+    assert.equal(n, 100)
+  })
+  it('사설 주소에서도 식별자 한도(사번 30분 3회·OTP 10분 5회)는 그대로', async () => {
+    let n = 0
+    while (n < 20 && (await tryAs('ktl', 'priv-emp', null, 'rejected', '10.244.1.7'))) n++
+    assert.equal(n, 3)
+    n = 0
+    while (n < 20 && (await tryAs('otp', 'priv-emp', null, 'rejected', null))) n++
+    assert.equal(n, 5)
+  })
+  it('공인 전역이 찬 상태에서도 사설 출처 요청은 막히지 않는다(반대로 사설 실패는 공인 판정에 합산된다 — 같은 버킷)', async () => {
+    for (let i = 0; i < 100; i++) await tryAs('ktl', `pub${i}`, null, 'rejected', pubIp(i))
+    assert.equal(await tryAs('ktl', 'pub-next', null, 'rejected', pubIp(500)), false)
+    assert.equal(await tryAs('ktl', 'priv-next', null, 'rejected', '10.0.0.9'), true)
+  })
+  it('게이트 IP당 자리: 사설·주소 불명은 상한 없음(전체 자리만), 공인은 4', async () => {
+    const burst = async (ip: string | null, n: number) => {
       const g = freshGates()
       const res = await Promise.all(Array.from({ length: n }, (_, i) => attemptLogin(db, { scope: 'ktl', id: `${ip}-u${i}`, ip }, async () => (await sleep(30), { outcome: 'ok' as const, value: null }), { gates: g })))
       return res.filter((r) => r.kind === 'done').length
     }
-    assert.equal(await burst(INTERNAL, 30), 30)
-    assert.equal(await burst(OTHER, 30), 4)
-    restore()
-    restore = () => {}
+    assert.equal(await burst('10.244.1.7', 30), 30)
+    assert.equal(await burst(null, 30), 30)
+    assert.equal(await burst('203.0.113.50', 30), 4)
+  })
+  it('특권 없음: ip-class는 한도·관측 로그·판정 방식 표시에만 쓰인다, 가드·세션·권한은 IP를 보지 않는다', () => {
+    const walk = (d: string): string[] => fs.readdirSync(path.join(root, d), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${d}/${e.name}`) : [`${d}/${e.name}`]))
+    const src = walk('src').filter((f) => /\.(ts|tsx)$/.test(f))
+    const read = (f: string) => fs.readFileSync(path.join(root, f), 'utf8')
+    assert.deepEqual(src.filter((f) => /from '[^']*ip-class'/.test(read(f))).sort(), ['src/lib/auth-handlers.ts', 'src/lib/client-ip.ts', 'src/lib/login-throttle.ts'])
+    assert.equal(fs.existsSync(path.join(root, 'src/lib/ip-budget.ts')), false) // 헤어핀 5배 제거
+    for (const f of ['src/server/auth-guard.ts', 'src/proxy.ts', 'src/lib/permissions.ts', 'src/lib/session.ts', 'src/lib/ktl-user.ts']) {
+      assert.doesNotMatch(read(f), /getClientIp|resolveClientIp|ip-class|isPublicIp|x-forwarded-for|peer-addr|192\.168/i, f)
+    }
   })
 })

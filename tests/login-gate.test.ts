@@ -99,41 +99,21 @@ describe('ConcurrencyGate.runPriority — 시작한 로그인의 마무리는 �
   })
 })
 
-describe('ConcurrencyGate — 헤어핀 NAT(192.168.0.1) IP당 자리 5배(총괄 결정: IP 단위 예산만 5배)', () => {
-  const HAIRPIN = '192.168.0.1'
-  it('운영 설정에서 헤어핀 사용자 20명이 동시에 들어와도 서로 밀어내지 않고(20자리), 21번째부터 거절 — 다른 IP는 4자리 그대로', async () => {
+describe('ConcurrencyGate — IP당 자리는 승수 없이 maxPerIp 하나(헤어핀 5배 제거, 3차 결정)', () => {
+  it('게이트는 넘겨받은 주소를 그대로 센다(어느 주소든 4자리). 사설·주소 불명은 호출측(attemptLogin)이 null로 넘겨 상한 없음', async () => {
     for (const opts of [LOGIN_GATE_OPTIONS.db, LOGIN_GATE_OPTIONS.upstream]) {
       const g = new ConcurrencyGate(opts)
       let release!: () => void
       const hold = new Promise<void>((r) => (release = r))
-      const hair = Array.from({ length: 21 }, () => g.run(HAIRPIN, () => hold))
-      const other = Array.from({ length: 5 }, () => g.run('203.0.113.9', () => hold))
+      const a = Array.from({ length: 6 }, () => g.run('192.168.0.1', () => hold))
+      const b = Array.from({ length: 6 }, () => g.run('203.0.113.9', () => hold))
+      const n = Array.from({ length: 20 }, () => g.run(null, () => hold))
       await sleep(5)
       release()
-      const hr = await Promise.all(hair)
-      const or = await Promise.all(other)
-      assert.equal((hr.filter((r) => r.ok)).length, opts.maxPerIp * 5)
-      assert.equal((or.filter((r) => r.ok)).length, opts.maxPerIp)
+      assert.equal(((await Promise.all(a)).filter((r) => r.ok)).length, opts.maxPerIp)
+      assert.equal(((await Promise.all(b)).filter((r) => r.ok)).length, opts.maxPerIp)
+      assert.equal(((await Promise.all(n)).filter((r) => r.ok)).length, 20)
       assert.deepEqual(g.stats(), { running: 0, queued: 0 })
     }
-  })
-  it('승수는 그 IP의 몫만 늘리고 게이트 전체 자리(동시 + 대기)는 늘리지 않는다', async () => {
-    const g = new ConcurrencyGate({ concurrency: 2, maxQueue: 3, maxWaitMs: 1000, maxPerIp: 4 })
-    let release!: () => void
-    const hold = new Promise<void>((r) => (release = r))
-    const res = Array.from({ length: 20 }, () => g.run(HAIRPIN, () => hold))
-    await sleep(5)
-    assert.deepEqual(g.stats(), { running: 2, queued: 3 }) // 헤어핀 몫 20이어도 전체는 2 + 3
-    release()
-    assert.equal(((await Promise.all(res)).filter((r) => r.ok)).length, 5)
-  })
-  it('헤어핀이 아닌 사설 주소·IP 모름은 승수 없음', async () => {
-    const g = new ConcurrencyGate({ concurrency: 100, maxQueue: 100, maxWaitMs: 1000, maxPerIp: 4 })
-    let release!: () => void
-    const hold = new Promise<void>((r) => (release = r))
-    const a = Array.from({ length: 6 }, () => g.run('192.168.0.10', () => hold))
-    await sleep(5)
-    release()
-    assert.equal(((await Promise.all(a)).filter((r) => r.ok)).length, 4)
   })
 })
