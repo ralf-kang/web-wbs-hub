@@ -1,21 +1,20 @@
-// 근거(원본): work-library bf38b8d src/lib/client-ip.ts — 이식. 차이: 헤더·표식 이름 wl → wbs, SMTP 경고 함수 제외(이 서비스는 SMTP 없음).
+// 근거(원본): work-library bf38b8d src/lib/client-ip.ts — 이식. 차이: 헤더·표식 이름 wl → wbs, SMTP 경고 함수 제외(이 서비스는 SMTP 없음),
+// 그리고 2026-12-28 총괄 결정 B로 (1) 신뢰할 프록시(TRUSTED_PROXY_CIDRS) 판정 추가, (2) IP를 모를 때 503(fail closed) 제거.
 /**
  * 클라이언트 IP 결정(순수 함수). 판정 모드는 ipSourceMode() 하나로 정한다.
  *
- *  - 'proxy'  (TRUST_PROXY=1): 앞단 프록시/LB가 x-forwarded-for를 덧붙여 준다고 믿는다. XFF는 클라이언트가 앞에 값을 덧붙여 위조할 수 있으므로
- *    **가장 오른쪽 값**(= 신뢰하는 프록시가 직접 본 주소)을 쓴다. 프록시가 N단이면 TRUST_PROXY_HOPS=N → 오른쪽에서 N번째.
- *  - 'socket' (그 밖 전부 — 직접 노출 배치의 기본): **x-forwarded-for 등 클라이언트가 보낸 헤더는 무시**하고 소켓 원격 주소를 쓴다.
- *    Linux Docker 게시 포트는 출발지 IP를 보존한다. Kubernetes NodePort(externalTrafficPolicy: Cluster)는 SNAT로 노드 주소가 될 수 있다
- *    — 배치 확인 필요(docs/login-throttle-ops.md §배치).
- *    Next 16 route handler는 소켓 주소를 노출하지 않고, Next 자신은 XFF가 없을 때만 소켓 주소로 채우므로(클라이언트 값이 이김) XFF로는 알 수 없다.
- *    그래서 scripts/peer-addr-preload.cjs(컨테이너 엔트리포인트가 NODE_OPTIONS=--require로 로드)가 Next보다 먼저 전용 헤더 PEER_ADDR_HEADER를
- *    소켓 주소로 **항상 덮어쓰고** 프로세스 표식 PEER_ADDR_HOOK_MARK를 세운다. 표식이 없으면(preload 없이 뜬 프로세스) 그 헤더는 클라이언트가
- *    위조할 수 있으므로 믿지 않는다 — 개발(next dev)에서는 null(IP 버킷 건너뜀), **운영에서는 로그인·인증번호 경로를 503으로 막는다**(resolveClientIp, fail closed).
- * null이면 호출측은 IP별 버킷을 건너뛴다.
+ *  - 'proxy'  (TRUST_PROXY=1): 앱 앞에 반드시 프록시가 있는 배치 전용. x-forwarded-for의 **가장 오른쪽 값**(TRUST_PROXY_HOPS=N이면 오른쪽에서 N번째).
+ *    직접 게시(NodePort·Docker 포트)에서 켜면 클라이언트가 XFF로 IP를 사칭할 수 있다 — Tanzu 배치에서는 켜지 않는다.
+ *  - 'socket' (그 밖 전부 — 기본): 소켓 원격 주소(scripts/peer-addr-preload.cjs가 PEER_ADDR_HEADER에 덮어씀, 표식이 있을 때만 믿음).
+ *    **소켓 상대가 TRUSTED_PROXY_CIDRS(예: tls-edge 주소)에 들 때만** 전달 헤더(X-Forwarded-For 오른쪽 값, 없으면 X-Real-IP)를 사용자 주소로 쓴다.
+ *    tls-edge(nginx)는 두 헤더를 사용자 주소로 **덮어쓰므로** 그 값은 위조할 수 없다. 밖에서 http로 직접 들어온 요청의 XFF는 무시한다.
+ *    주의: externalTrafficPolicy: Cluster의 SNAT 때문에 직접 요청도 소켓 주소가 노드·게이트웨이(클러스터 내부 대역)로 보일 수 있다.
+ *    그래서 "내부 대역이면 헤더를 믿는다"는 규칙은 쓰지 않는다(사칭 허용). TRUSTED_PROXY_CIDRS에는 tls-edge 주소만 정확히 넣는다 — 확인 전에는 비워 둔다.
+ *    LOGIN_IP_INTERNAL_CIDRS(src/lib/ip-budget.ts, IP 한도 완화)와는 별개 설정이다.
+ * IP를 모르면(null — preload 없음, 신뢰 프록시인데 헤더 없음) 호출측은 **IP 단위 한도만 건너뛴다**(로그인을 막지 않는다, 결정 B).
+ * 사번·이메일(식별자) 한도와 전역 한도가 주 장치다.
  *
- * 특수 주소 면제 없음(의도): 헤어핀 NAT로 들어온 요청은 공유기의 사설 주소로, 호스트 자신의 요청은 Docker 브리지 게이트웨이(브리지마다 다름)로 보인다.
- * 공유기 주소를 사내망으로 면제하면 같은 경로로 들어오는 인터넷 트래픽까지 면제되고, 게이트웨이 주소는 같은 호스트의 아무 컨테이너나 쓸 수 있으므로
- * **일반 IP와 똑같이 센다**(그 주소를 공유하는 사용자는 버킷 하나를 나눠 쓴다).
+ * 특수 주소 면제 없음(의도): 헤어핀·게이트웨이 주소도 일반 IP와 똑같이 센다(예외는 ip-budget.ts의 헤어핀 5배·내부 대역 설정뿐).
  */
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/
 const IPV6 = /^[0-9a-f:]+$/i
@@ -24,7 +23,15 @@ const IPV6 = /^[0-9a-f:]+$/i
 export const PEER_ADDR_HEADER = 'x-wbs-peer-addr'
 export const PEER_ADDR_HOOK_MARK = Symbol.for('wbs.peerAddrHook')
 
+import { cachedCidrList } from './cidr'
+
 type Env = Record<string, string | undefined>
+export const TRUSTED_PROXY_CIDRS_ENV = 'TRUSTED_PROXY_CIDRS'
+const cachedTrusted = cachedCidrList()
+/** 소켓 상대가 신뢰할 프록시(tls-edge)인가. 설정이 비면 항상 false(전달 헤더를 전혀 쓰지 않음). */
+export function isTrustedProxy(peer: string | null, env: Env = process.env): boolean {
+  return peer !== null && cachedTrusted(env[TRUSTED_PROXY_CIDRS_ENV]).contains(peer)
+}
 type HeaderLike = { get(name: string): string | null }
 
 export type IpSourceMode = 'proxy' | 'socket'
@@ -59,41 +66,42 @@ export function getClientIp(headers: HeaderLike, env: Env = process.env, hookIns
   }
   // socket: 클라이언트 헤더(XFF 등)는 보지 않는다. preload가 덮어쓴 전용 헤더만, 그것도 preload가 설치된 프로세스에서만.
   if (!hookInstalled) return null
-  return normalizeIp(headers.get(PEER_ADDR_HEADER))
+  const peer = normalizeIp(headers.get(PEER_ADDR_HEADER))
+  if (!isTrustedProxy(peer, env)) return peer
+  // 소켓 상대가 tls-edge: 그 프록시가 덮어쓴 사용자 주소. 없거나 이상하면 모름(null) — 프록시 주소로 대신 세지 않는다(전 사용자 공용 버킷 방지).
+  const xff = headers.get('x-forwarded-for')
+  const right = xff ? xff.split(',').map((p) => p.trim()).filter(Boolean).pop() : undefined
+  return normalizeIp(right) ?? normalizeIp(headers.get('x-real-ip'))
 }
 
-/**
- * production에서 IP를 판정할 수 없는 설정이면 true — TRUST_PROXY=1도 아니고 소켓 주소 preload도 없음.
- * 이때 IP별 한도가 조용히 꺼지는(fail open) 대신 무인증 인증 경로를 503으로 막는다(3508·vistor-report와 같은 원칙).
- */
+/** production인데 IP 판정 수단(preload·TRUST_PROXY)이 없는가 — 이때는 IP 단위 한도 없이 동작한다(경고만, 결정 B). */
 export function ipSourceMissing(env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): boolean {
   return env.NODE_ENV === 'production' && env.TRUST_PROXY !== '1' && !hookInstalled
 }
 
-export const CLIENT_IP_UNAVAILABLE_MESSAGE = '서버 설정 오류로 지금은 로그인할 수 없습니다. 관리자에게 문의해 주세요.'
-
-/** 무인증 인증 경로(로그인·OTP·인증번호)용: 판정 불가 설정이면 {ok:false}(호출측 503), 아니면 IP(모르면 null). */
-export function resolveClientIp(
-  headers: HeaderLike,
-  env: Env = process.env,
-  hookInstalled: boolean = peerAddrHookInstalled(),
-): { ok: true; ip: string | null } | { ok: false } {
-  if (ipSourceMissing(env, hookInstalled)) return { ok: false }
-  return { ok: true, ip: getClientIp(headers, env, hookInstalled) }
+/** 무인증 인증 경로(로그인·OTP)용 클라이언트 IP. 모르면 null → IP 단위 한도만 건너뛴다(로그인은 막지 않는다). */
+export function resolveClientIp(headers: HeaderLike, env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
+  return getClientIp(headers, env, hookInstalled)
 }
 
 /** production 기동 시 IP 판정 방식 경고(정상이면 null). instrumentation.ts가 사용. */
 export function trustProxyWarning(env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
+  const out: string[] = []
   if (ipSourceMissing(env, hookInstalled)) {
-    return '[security] 소켓 주소 preload(peer-addr-preload.cjs)가 로드되지 않았고 TRUST_PROXY도 설정되지 않아 클라이언트 IP를 판정할 수 없습니다 — IP별 한도 없이 열지 않도록 로그인·인증번호 경로가 503으로 거부됩니다. 컨테이너 엔트리포인트(docker-entrypoint.sh)로 기동하거나 node --require ./peer-addr-preload.cjs server.js 로 기동하세요. 앞단 프록시/LB가 x-forwarded-for를 넣어 준다면 TRUST_PROXY=1(+필요 시 TRUST_PROXY_HOPS)을 설정하세요.'
+    out.push('[security] 소켓 주소 preload(peer-addr-preload.cjs)가 로드되지 않았고 TRUST_PROXY도 설정되지 않아 클라이언트 IP를 판정할 수 없습니다 — IP 단위 로그인 한도 없이 동작합니다(사번·이메일·전역 한도는 그대로). 컨테이너 엔트리포인트(docker-entrypoint.sh)로 기동하세요.')
   }
-  return null
+  const t = cachedTrusted(env[TRUSTED_PROXY_CIDRS_ENV])
+  if (t.invalid.length) out.push(`[security] ${TRUSTED_PROXY_CIDRS_ENV}에서 무시한 값: ${t.invalid.join(', ')}(형식 오류 또는 너무 넓은 대역)`)
+  if (env.TRUST_PROXY === '1' && t.valid.length) out.push(`[security] TRUST_PROXY=1이면 ${TRUSTED_PROXY_CIDRS_ENV}는 쓰이지 않습니다(모든 요청의 XFF를 믿음). 직접 게시 배치라면 TRUST_PROXY를 끄세요.`)
+  return out.length ? out.join('\n') : null
 }
 
 /** production에서 IP 판정 방식이 정상일 때의 기동 안내(경고 아님). 없으면 null. */
 export function ipSourceNotice(env: Env = process.env, hookInstalled: boolean = peerAddrHookInstalled()): string | null {
   if (env.NODE_ENV !== 'production') return null
   if (env.TRUST_PROXY === '1') return `[auth] 클라이언트 IP = x-forwarded-for 오른쪽에서 ${Math.max(1, parseInt(env.TRUST_PROXY_HOPS ?? '1', 10) || 1)}번째(TRUST_PROXY=1)`
-  if (hookInstalled) return '[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload) — x-forwarded-for는 무시, IP별 발송·검증·로그인 한도 적용'
-  return null
+  if (!hookInstalled) return null
+  const t = cachedTrusted(env[TRUSTED_PROXY_CIDRS_ENV])
+  if (t.valid.length) return `[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload). 소켓 상대가 신뢰 프록시(${t.valid.join(', ')})일 때만 X-Forwarded-For/X-Real-IP 사용`
+  return '[auth] 클라이언트 IP = 소켓 원격 주소(peer-addr preload) — 전달 헤더(x-forwarded-for 등)는 무시(TRUSTED_PROXY_CIDRS 비어 있음)'
 }

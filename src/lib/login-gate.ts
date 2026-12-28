@@ -12,7 +12,7 @@
  *  - maxWaitMs   : 줄에서 기다리는 최대 시간(넘기면 busy)
  *  - maxPerIp    : 한 IP가 동시에 쥘 수 있는 자리(실행 + 대기) 상한 — 클라이언트 하나가 줄 전체를 채워 다른 사람을 밀어내지 못하게.
  *                  헤어핀 NAT 주소는 ipBudget 승수(5배)를 받는다(사내 여러 명이 한 주소).
- *                  IP를 모르면(null) 이 상한은 적용하지 않는다.
+ *                  IP를 모르면(null)·클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS)이면 이 상한은 적용하지 않는다.
  *
  * 이 게이트는 부하 조절일 뿐 **한도의 정확성을 책임지지 않는다**(한도는 DB의 사번 단위 잠금·원자적 증가가 지킨다).
  * 인스턴스가 여러 대면 상한도 인스턴스 수만큼 곱해진다.
@@ -48,6 +48,7 @@ export class ConcurrencyGate {
 
   /** 자리를 얻으면 fn을 실행해 {ok:true}, 못 얻으면 fn을 부르지 않고 {ok:false}. fn이 던지면 자리를 돌려주고 그대로 던진다. */
   async run<T>(ip: string | null, fn: () => Promise<T>): Promise<GateResult<T>> {
+    // 클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS)은 호출측(attemptLogin)이 ip를 null로 넘긴다 → IP당 자리 상한 없음, 전체 자리는 그대로.
     if (ip !== null) {
       const n = this.perIp.get(ip) ?? 0
       // IP당 자리도 IP 단위 예산이라 헤어핀 NAT 주소에는 같은 승수(ipBudget, 5배)를 준다 — 사내 사용자 여럿이 한 주소로 보이므로.

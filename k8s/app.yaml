@@ -38,6 +38,13 @@ spec:
     spec:
       imagePullSecrets:
       - name: harbor-registry-secret
+      # 결정 A(2026-12-28): 클러스터 DNS가 mobile.ktl.re.kr을 풀지 못한다(sandbox 파드 실측). TCP 203.243.174.57:443은 연결됨.
+      # 이름만 고정하고 TLS 인증서 검증은 그대로다(검증을 끄는 설정 없음 — 인증서가 이 이름으로 맞아야 연결된다).
+      # 주의: 그룹웨어 IP가 바뀌면 연결이 깨진다(임직원 로그인 503). 클러스터 DNS가 고쳐지면 이 hostAliases를 지운다.
+      hostAliases:
+      - ip: "203.243.174.57"
+        hostnames:
+        - "mobile.ktl.re.kr"
       securityContext:
         # Dockerfile의 USER nextjs(uid/gid 1001)와 일치. runAsNonRoot는 숫자 uid가 필요하다.
         runAsNonRoot: true
@@ -63,9 +70,13 @@ spec:
           value: "3000"
         - name: HOSTNAME
           value: "0.0.0.0"
-        # NodePort는 HTTP 직접 접속이므로 0. HTTPS 프록시 뒤로 옮기면 1로 바꾼다.
+        # NodePort(:30508)는 HTTP 직접 접속도 받으므로 0(결정 D — 유지). https는 tls-edge(:31508) 경유.
         - name: COOKIE_SECURE
           value: "0"
+        # 클라이언트 IP 관련(선택, 지금은 넣지 않음 — 값 확인 전):
+        #  TRUSTED_PROXY_CIDRS     : 소켓 상대가 이 주소(tls-edge)일 때만 X-Forwarded-For/X-Real-IP를 믿는다. tls-edge 주소만 정확히 넣을 수 있을 때만 설정.
+        #  LOGIN_IP_INTERNAL_CIDRS : 이 주소(SNAT된 노드·게이트웨이)로 보이는 요청은 IP 단위 로그인 한도만 건너뛴다. 사번·이메일·전역 한도는 그대로.
+        #  TRUST_PROXY=1은 켜지 않는다(NodePort 직접 요청의 XFF까지 믿게 됨). 설명: docs/tanzu-deploy.md
         - name: UPLOAD_DIR
           value: /app/uploads
         - name: APP_VERSION
@@ -95,13 +106,13 @@ spec:
             secretKeyRef:
               name: web-wbs-hub-secret
               key: ADMIN_PASSWORD
-        # KTL 그룹웨어 임직원 로그인 AES 키(필수). Secret에 키가 없으면 파드가 뜨지 않는다(CreateContainerConfigError) —
-        # 키가 비어 있어도 엔트리포인트·instrumentation.ts가 기동을 거부한다(코드 기본값 없음).
+        # KTL 그룹웨어 임직원 로그인 AES 키(선택 — 결정 E). 없으면 파드는 정상 기동하고 임직원 로그인만 503(화면에 '현재 사용할 수 없음').
         - name: KTL_AUTH_AES_KEY
           valueFrom:
             secretKeyRef:
               name: web-wbs-hub-secret
               key: KTL_AUTH_AES_KEY
+              optional: true
         # 그룹웨어 인증 API 주소(선택, 없으면 https://mobile.ktl.re.kr)
         - name: KTL_AUTH_BASE_URL
           valueFrom:

@@ -11,7 +11,7 @@
  * 이 파일은 Next가 요청을 보기 전에(http.Server 'request' 이벤트 단계) 전용 내부 헤더 PEER_ADDR_HEADER를
  * **항상** 소켓 원격 주소로 덮어쓴다(클라이언트가 같은 이름의 헤더를 보내도 지워진다). 그리고 프로세스 표식(HOOK_MARK)을 세운다.
  * src/lib/client-ip.ts는 표식이 있을 때만 이 헤더를 믿는다 — preload 없이 뜬 프로세스(next dev·next start·command 덮어쓰기)에서는
- * 클라이언트가 이 헤더를 직접 넣어 위조할 수 있으므로 무시한다(운영이면 로그인 경로를 503으로 막는다).
+ * 클라이언트가 이 헤더를 직접 넣어 위조할 수 있으므로 무시한다(IP를 모르는 것으로 보고 IP 단위 한도만 건너뛴다 — 2026-12-28 결정 B).
  *
  * 상수는 src/lib/client-ip.ts와 같아야 한다(tests/peer-addr.test.ts가 대조).
  */

@@ -3,7 +3,7 @@
  * 그래서 DB·그룹웨어 없이(가짜 db·가짜 업스트림) 라우트 수준 시험이 가능하다(tests/auth-routes.test.ts).
  *
  * 근거(원본): work-library bf38b8d src/app/api/auth/{login,otp}/route.ts. 순서(기준 §1.2·§6.1):
- *   CSRF(checkJsonSameOrigin) → 입력 검사(zod) → [OTP: pending 쿠키 검사] → IP 판정(resolveClientIp, 판정 불가면 503 fail closed)
+ *   CSRF(checkJsonSameOrigin) → [임직원: 그룹웨어 키 미설정이면 503] → 입력 검사(zod) → [OTP: pending 쿠키 검사] → IP 판정(resolveClientIp, 모르면 IP 한도만 건너뜀 — 결정 B)
  *   → attemptLogin(업스트림 호출 **전** 예약) → 업스트림 호출 → 3분류 → 응답 매핑(거부는 고정 문구) → 쿠키
  * 차이:
  *   - 최고관리자 차단 단계 없음(이 서비스에는 최고관리자 경로가 없다 — 총괄 결정).
@@ -18,17 +18,18 @@ import { hashPassword, verifyPassword as bcryptVerify } from './auth'
 import {
   BAD_REQUEST_MESSAGE,
   KTL_REJECTED_MESSAGE,
+  KTL_UNAVAILABLE_MESSAGE,
   OTP_REJECTED_MESSAGE,
   PASSWORD_REJECTED_MESSAGE,
   PENDING_INVALID_MESSAGE,
   UPSTREAM_UNREACHABLE_MESSAGE,
 } from './auth-messages'
-import { CLIENT_IP_UNAVAILABLE_MESSAGE, peerAddrHookInstalled, resolveClientIp } from './client-ip'
+import { peerAddrHookInstalled, resolveClientIp } from './client-ip'
 import { normalizeEmail } from './email'
 import { verifyCredentials as ktlVerifyCredentials, verifyOtp as ktlVerifyOtp, type UpstreamResult } from './ktl'
 import { PENDING_COOKIE, PENDING_COOKIE_PATH, PENDING_TTL_SECONDS, matchPendingLoginId, signPendingToken } from './ktl-pending'
 import { normalizeEmployeeNo, type ResolveKtlUserResult } from './ktl-user'
-import { LOGIN_BUSY_MESSAGE, LOGIN_GATES, LOGIN_THROTTLED_MESSAGE, attemptLogin, type LoginGates } from './login-throttle'
+import { LOGIN_BUSY_MESSAGE, LOGIN_GATES, LOGIN_THROTTLE, LOGIN_THROTTLED_MESSAGE, PASSWORD_ADMIN_RULE, attemptLogin, type LoginGates } from './login-throttle'
 import { checkJsonSameOrigin } from './request-guard'
 import { SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, shouldUseSecureCookie, signSessionToken } from './session'
 
@@ -59,8 +60,12 @@ export interface AuthResult {
 
 export interface PasswordUserRow {
   id: string
+  email: string
   isActive: boolean
   passwordHash: string | null
+  /** 사번이 연결된 계정이면 값이 있다 → 이메일 로그인 거부(OTP 우회 차단), 시스템 관리자 예외만 허용. */
+  employeeNo: string | null
+  systemRole: string
 }
 
 export interface AuthDeps {
@@ -98,7 +103,12 @@ async function parseBody<T>(req: AuthRequest, schema: z.ZodType<T>, fallback: st
   return { ok: true, data: parsed.data }
 }
 
-function ipOf(req: AuthRequest, deps: AuthDeps): { ok: true; ip: string | null } | { ok: false } {
+/** 그룹웨어 AES 키가 설정됐는가(결정 E). 없으면 임직원 라우트는 503 — 한도 예약(attemptLogin)·그룹웨어 호출 없음. */
+export function ktlKeyConfigured(env: Env): boolean {
+  return !!env.KTL_AUTH_AES_KEY?.trim()
+}
+
+function ipOf(req: AuthRequest, deps: AuthDeps): string | null {
   return resolveClientIp(req.headers, deps.env ?? process.env, deps.hookInstalled ?? peerAddrHookInstalled())
 }
 
@@ -115,6 +125,7 @@ export async function handleKtlLogin(req: AuthRequest, deps: AuthDeps): Promise<
   const env = deps.env ?? process.env
   const guard = checkJsonSameOrigin(req.headers, env)
   if (!guard.ok) return err(guard.status, BAD_REQUEST_MESSAGE)
+  if (!ktlKeyConfigured(env)) return err(503, KTL_UNAVAILABLE_MESSAGE)
 
   const body = await parseBody(req, KtlLoginBody, '입력 정보가 올바르지 않습니다.')
   if (!body.ok) return body.res
@@ -122,15 +133,14 @@ export async function handleKtlLogin(req: AuthRequest, deps: AuthDeps): Promise<
   if (!normalizeEmployeeNo(body.data.loginId)) return err(400, '사원번호 형식이 올바르지 않습니다.')
 
   const ip = ipOf(req, deps)
-  if (!ip.ok) return err(503, CLIENT_IP_UNAVAILABLE_MESSAGE)
 
   const verify = deps.verifyCredentials ?? ktlVerifyCredentials
   try {
     // 예약(원자적 증가) 후 그룹웨어 호출 — 막힌 요청·동시에 쏜 초과 요청은 그룹웨어에 닿지 않는다.
-    const attempt = await attemptLogin(deps.db, { scope: 'ktl', id: body.data.loginId, ip: ip.ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'ktl', id: body.data.loginId, ip }, async () => {
       const r = await verify(body.data.loginId, body.data.password)
       return { outcome: r.ok ? ('ok' as const) : r.kind, value: r }
-    }, { gates: deps.gates ?? LOGIN_GATES })
+    }, { gates: deps.gates ?? LOGIN_GATES, env })
     if (attempt.kind !== 'done') return throttleResult(attempt.kind)
     const r = attempt.value
     if (!r.ok) {
@@ -155,6 +165,7 @@ export async function handleKtlOtp(req: AuthRequest, deps: AuthDeps): Promise<Au
   const env = deps.env ?? process.env
   const guard = checkJsonSameOrigin(req.headers, env)
   if (!guard.ok) return err(guard.status, BAD_REQUEST_MESSAGE)
+  if (!ktlKeyConfigured(env)) return err(503, KTL_UNAVAILABLE_MESSAGE)
 
   const body = await parseBody(req, KtlOtpBody, '입력 정보가 올바르지 않습니다.')
   if (!body.ok) return body.res
@@ -164,14 +175,13 @@ export async function handleKtlOtp(req: AuthRequest, deps: AuthDeps): Promise<Au
   if (!pendingId) return err(401, PENDING_INVALID_MESSAGE)
 
   const ip = ipOf(req, deps)
-  if (!ip.ok) return err(503, CLIENT_IP_UNAVAILABLE_MESSAGE)
 
   const verify = deps.verifyOtp ?? ktlVerifyOtp
   try {
-    const attempt = await attemptLogin(deps.db, { scope: 'otp', id: pendingId, ip: ip.ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'otp', id: pendingId, ip }, async () => {
       const r = await verify(pendingId, body.data.otp)
       return { outcome: r.ok ? ('ok' as const) : r.kind, value: r }
-    }, { gates: deps.gates ?? LOGIN_GATES })
+    }, { gates: deps.gates ?? LOGIN_GATES, env })
     // 혼잡은 이 사용자의 한도와 무관 — pending을 지우면 공격 부하만으로 정상 사용자가 1단계로 밀려난다(유지).
     if (attempt.kind === 'busy') return throttleResult('busy')
     // 한도 초과는 pending도 지워 처음부터 다시(비밀번호 단계 한도까지 다시 거치게).
@@ -212,6 +222,22 @@ export function passwordLoginKey(raw: string): string {
   return normalizeEmail(raw) ?? raw.trim().toLowerCase()
 }
 
+/** 시스템 관리자 예외 이메일(ADMIN_EMAIL을 passwordLoginKey로 정규화). 비어 있으면 null(예외 없음). */
+export function adminEmailKey(env: Env): string | null {
+  const raw = env.ADMIN_EMAIL?.trim()
+  return raw ? passwordLoginKey(raw) : null
+}
+
+/**
+ * 이메일 로그인을 허용하는 계정인가(OTP 우회 차단, 2026-12-28 총괄 결정).
+ * 사번이 연결된 계정(employeeNo 있음)은 그룹웨어 OTP를 거쳐야 한다 → 이메일 로그인 거부.
+ * 예외 하나: systemRole ADMIN이면서 email이 ADMIN_EMAIL과 같은(정규화 비교) 시스템 관리자 — 사번이 있어도 허용(비상 입구).
+ */
+export function passwordLoginAllowed(user: PasswordUserRow, adminKey: string | null): boolean {
+  if (user.employeeNo === null) return true
+  return adminKey !== null && user.systemRole === 'ADMIN' && passwordLoginKey(user.email) === adminKey
+}
+
 export async function handlePasswordLogin(req: AuthRequest, deps: AuthDeps): Promise<AuthResult> {
   const env = deps.env ?? process.env
   const guard = checkJsonSameOrigin(req.headers, env)
@@ -222,22 +248,26 @@ export async function handlePasswordLogin(req: AuthRequest, deps: AuthDeps): Pro
   const email = passwordLoginKey(body.data.email)
 
   const ip = ipOf(req, deps)
-  if (!ip.ok) return err(503, CLIENT_IP_UNAVAILABLE_MESSAGE)
 
   if (!deps.findPasswordUser) throw new Error('findPasswordUser 미주입')
   const find = deps.findPasswordUser
   const verify = deps.verifyPassword ?? bcryptVerify
   const gates = deps.gates ?? LOGIN_GATES
+  // 관리자 예외 한도(하루 한도 없음, 롤링 30분 3회는 유지)는 **입력 이메일만으로** 정한다 — 그룹웨어·DB 조회 전이라
+  // 계정 존재 여부가 한도 동작으로 드러나지 않고 DB 조회도 늘지 않는다. 실제 ADMIN 여부는 아래 인증 단계에서 확인.
+  const adminKey = adminEmailKey(env)
+  const rule = adminKey !== null && email === adminKey ? PASSWORD_ADMIN_RULE : LOGIN_THROTTLE.password
   try {
-    const attempt = await attemptLogin(deps.db, { scope: 'password', id: email, ip: ip.ip }, async () => {
+    const attempt = await attemptLogin(deps.db, { scope: 'password', id: email, ip }, async () => {
       // 사용자 조회도 로그인 경로의 DB 작업 — DB 게이트 안에서(버리지 않고 줄 맨 앞, 동시 DB 작업 상한 유지).
       const user = await gates.db.runPriority(() => find(email))
-      // 없는 계정·비밀번호 없는 계정(KTL 전용)·비활성 계정·틀린 비밀번호를 모두 같은 '거부'로(문구·상태·한도 계수 동일).
+      // 없는 계정·비밀번호 없는 계정(KTL 전용)·비활성 계정·사번 연결 계정(관리자 예외 제외)·틀린 비밀번호를
+      // 모두 같은 '거부'로(문구·상태·한도 계수 동일). bcrypt 비교는 항상 한 번 한다(사번 연결 계정도 실제 해시로 비교 — 같은 시간).
       const hash = user?.passwordHash ?? (await getDummyHash())
       const match = await verify(body.data.password, hash)
-      const ok = !!user && !!user.passwordHash && user.isActive && match
+      const ok = !!user && !!user.passwordHash && user.isActive && match && passwordLoginAllowed(user, adminKey)
       return { outcome: ok ? ('ok' as const) : ('rejected' as const), value: ok ? user!.id : null }
-    }, { gates })
+    }, { gates, rule, env })
     if (attempt.kind !== 'done') return throttleResult(attempt.kind)
     if (attempt.outcome !== 'ok' || !attempt.value) return err(401, PASSWORD_REJECTED_MESSAGE)
 

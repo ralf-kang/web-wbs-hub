@@ -1,10 +1,12 @@
 /**
  * KTL 그룹웨어 인증 API 클라이언트(사번·비밀번호 → Google OTP).
- * 근거(원본): work-library bf38b8d src/lib/auth/ktl.ts — 이 파일은 원본과 **바이트 단위로 같게** 유지한다(3분류·엄격한 성공 판정·AES 규격).
+ * 근거(원본): work-library bf38b8d src/lib/auth/ktl.ts — 원본과 같게 유지한다(3분류·엄격한 성공 판정·AES 규격).
+ * 예외: `// [wbs-diag]` 표시 줄만 추가(결정 F — 연결 실패 원인 로그, 응답·분류는 그대로). tests/auth-ktl.test.ts가 표시 줄을 걷어 낸 본문을 원본 해시와 대조한다.
  * 그룹웨어 거부 메시지(extractMessage)는 라우트가 응답에 쓰지 않는다 — 거부 응답은 src/lib/auth-messages.ts 고정 문구.
- * KTL_AUTH_AES_KEY가 없으면 기동 실패(src/instrumentation.ts, docker-entrypoint.sh). 코드 기본값 없음.
+ * KTL_AUTH_AES_KEY가 없으면 임직원 라우트가 이 파일을 부르기 전에 503(결정 E, src/lib/auth-handlers.ts ktlKeyConfigured). 코드 기본값 없음.
  */
 import { createCipheriv } from 'node:crypto'
+import { classifyResponseFailure, classifyTransportError, logUpstreamFailure } from './ktl-diag' // [wbs-diag]
 
 export const UPSTREAM_TIMEOUT_MS = 10_000
 
@@ -99,9 +101,12 @@ async function timedCall(url: string, init: RequestInit, failMsg: string): Promi
     const text = await res.text()
     const kind = classifyUpstream(res.status, text)
     if (kind === 'ok') return { ok: true }
+    if (kind === 'unreachable') logUpstreamFailure(classifyResponseFailure(res.status), url, { status: res.status }) // [wbs-diag]
     if (kind === 'unreachable') return { ok: false, kind, message: UNREACHABLE_MESSAGE }
     return { ok: false, kind, message: extractMessage(safeJsonParse(text)) ?? failMsg }
-  } catch {
+  } catch (diagErr) { // [wbs-diag] 원본: `} catch {`
+    const d = classifyTransportError(diagErr, ac.signal.aborted) // [wbs-diag]
+    logUpstreamFailure(d.cause, url, { code: d.code }) // [wbs-diag]
     return { ok: false, kind: 'unreachable', message: UNREACHABLE_MESSAGE }
   } finally {
     clearTimeout(timer)

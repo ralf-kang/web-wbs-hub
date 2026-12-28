@@ -30,6 +30,7 @@ import {
 } from '../src/lib/ktl-user'
 import { normalizeEmail } from '../src/lib/email'
 import { checkJsonSameOrigin } from '../src/lib/request-guard'
+import { classifyResponseFailure, classifyTransportError, logUpstreamFailure } from '../src/lib/ktl-diag'
 import { safeNextPath } from '../src/lib/next-path'
 import { signSessionToken, verifySessionToken } from '../src/lib/session'
 import { withEnv } from './helpers/fake-db'
@@ -52,14 +53,20 @@ afterEach(() => {
 })
 
 describe('KTL 그룹웨어 클라이언트(src/lib/ktl.ts = 원본과 같은 코드)', () => {
-  it('머리 주석을 뺀 본문이 원본(work-library bf38b8d src/lib/auth/ktl.ts, LF 기준)의 SHA-256과 같다', () => {
+  it('머리 주석·[wbs-diag] 표시 줄을 뺀 본문이 원본(work-library bf38b8d src/lib/auth/ktl.ts, LF 기준)의 SHA-256과 같다', () => {
     // 원본 해시 고정: git -C projects/work-library show bf38b8d:src/lib/auth/ktl.ts | tr -d '\r' | sha256sum
     const ORIGINAL_SHA256 = 'f9ed54be0dd48797f276dc0cd57682a5a351832d7b4a4eec3bec210be8c447f1'
     const mine = fs.readFileSync(path.join(root, 'src/lib/ktl.ts'), 'utf8').replace(/\r\n/g, '\n')
     const start = mine.indexOf("import { createCipheriv } from 'node:crypto'")
     assert.ok(start >= 0)
-    const body = mine.slice(start)
+    // 결정 F: `// [wbs-diag]` 표시 줄만 추가·변경 허용 — 추가 줄은 걷어 내고, 바꾼 catch 줄은 원본 `} catch {`로 되돌려 대조한다.
+    const body = mine
+      .slice(start)
+      .split('\n')
+      .flatMap((l) => (/\/\/ \[wbs-diag\] 원본: `(.*)`$/.test(l) ? [l.replace(/^(\s*).*\/\/ \[wbs-diag\] 원본: `(.*)`$/, '$1$2')] : l.includes('// [wbs-diag]') ? [] : [l]))
+      .join('\n')
     assert.equal(createHash('sha256').update(body).digest('hex'), ORIGINAL_SHA256)
+    assert.equal(mine.split('\n').filter((l) => l.includes('// [wbs-diag]')).length, 6) // 표시 줄 수 고정(몰래 늘지 않게)
     assert.match(body, /export function classifyUpstream\(status: number, text: string\): 'ok' \| 'rejected' \| 'unreachable'/)
     assert.doesNotMatch(body, /isKtlConfigured/)
     assert.equal(UPSTREAM_TIMEOUT_MS, 10_000)
@@ -185,6 +192,78 @@ describe('CSRF 검사(checkJsonSameOrigin)', () => {
     // x-forwarded-host는 TRUST_PROXY=1일 때만
     assert.deepEqual(checkJsonSameOrigin(h({ 'content-type': 'application/json', origin: 'https://pub', host: 'in:3000', 'x-forwarded-host': 'pub' }), {}), { ok: false, status: 403 })
     assert.deepEqual(checkJsonSameOrigin(h({ 'content-type': 'application/json', origin: 'https://pub', host: 'in:3000', 'x-forwarded-host': 'pub' }), { TRUST_PROXY: '1' }), { ok: true })
+  })
+  // 결정 C: Tanzu 두 입구. http 직접(NodePort :30508)과 https(tls-edge :31508 — Host를 그대로 넘기고 X-Forwarded-Proto: https 고정).
+  // 비교는 host:port 그대로다(스킴은 비교하지 않음 — tls-edge 뒤의 앱은 http로 받으므로). 두 입구 모두 Origin의 port = Host의 port.
+  it('결정 C: http 주소(:30508)와 https 주소(:31508, X-Forwarded-Proto https) 둘 다 통과, port가 엇갈리면 403', () => {
+    const J = 'application/json'
+    const viaHttp = { 'content-type': J, origin: 'http://wbs.example.internal:30508', host: 'wbs.example.internal:30508' }
+    const viaHttps = { 'content-type': J, origin: 'https://wbs.example.internal:31508', host: 'wbs.example.internal:31508', 'x-forwarded-proto': 'https', 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '198.51.100.7' }
+    for (const env of [{}, { NODE_ENV: 'production', TRUSTED_PROXY_CIDRS: '10.42.7.9' }]) {
+      assert.deepEqual(checkJsonSameOrigin(h(viaHttp), env), { ok: true })
+      assert.deepEqual(checkJsonSameOrigin(h(viaHttps), env), { ok: true })
+      // 한쪽 입구의 화면에서 다른 쪽 port로 보낸 요청(또는 port 누락)은 다른 출처
+      assert.deepEqual(checkJsonSameOrigin(h({ ...viaHttps, host: 'wbs.example.internal:30508' }), env), { ok: false, status: 403 })
+      assert.deepEqual(checkJsonSameOrigin(h({ ...viaHttp, origin: 'http://wbs.example.internal:31508' }), env), { ok: false, status: 403 })
+      assert.deepEqual(checkJsonSameOrigin(h({ ...viaHttps, origin: 'https://wbs.example.internal' }), env), { ok: false, status: 403 })
+    }
+    // Referer만 있는 경우도 같은 규칙
+    assert.deepEqual(checkJsonSameOrigin(h({ 'content-type': J, referer: 'https://wbs.example.internal:31508/login', host: 'wbs.example.internal:31508', 'x-forwarded-proto': 'https' }), {}), { ok: true })
+  })
+})
+
+describe('그룹웨어 연결 실패 원인 분류(결정 F, src/lib/ktl-diag.ts)', () => {
+  const e = (code: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { code, ...extra })
+  const fetchFailed = (cause: unknown) => Object.assign(new TypeError('fetch failed'), { cause })
+  it('DNS: ENOTFOUND·EAI_AGAIN(undici cause 사슬 안이어도)', () => {
+    assert.deepEqual(classifyTransportError(fetchFailed(e('ENOTFOUND'))), { cause: 'dns', code: 'ENOTFOUND' })
+    assert.deepEqual(classifyTransportError(fetchFailed(e('EAI_AGAIN'))), { cause: 'dns', code: 'EAI_AGAIN' })
+  })
+  it('TLS: CERT_*·UNABLE_TO_VERIFY_*·SELF_SIGNED·ERR_TLS_*', () => {
+    for (const c of ['CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_SSL_WRONG_VERSION_NUMBER']) {
+      assert.deepEqual(classifyTransportError(fetchFailed(e(c))), { cause: 'tls', code: c }, c)
+    }
+  })
+  it('타임아웃: 우리 타이머 abort·AbortError·ETIMEDOUT·UND_ERR_CONNECT_TIMEOUT', () => {
+    assert.equal(classifyTransportError(new Error('x'), true).cause, 'timeout')
+    assert.equal(classifyTransportError(Object.assign(new Error('aborted'), { name: 'AbortError' })).cause, 'timeout')
+    assert.deepEqual(classifyTransportError(fetchFailed(e('UND_ERR_CONNECT_TIMEOUT'))), { cause: 'timeout', code: 'UND_ERR_CONNECT_TIMEOUT' })
+    assert.deepEqual(classifyTransportError(fetchFailed(e('ETIMEDOUT'))), { cause: 'timeout', code: 'ETIMEDOUT' })
+  })
+  it('그 밖의 전송 오류는 connect(ECONNREFUSED·코드 없음)', () => {
+    assert.deepEqual(classifyTransportError(fetchFailed(e('ECONNREFUSED'))), { cause: 'connect', code: 'ECONNREFUSED' })
+    assert.deepEqual(classifyTransportError('weird'), { cause: 'connect', code: null })
+  })
+  it('응답은 받았는데 unreachable: 2xx 아님 → http, 2xx인데 JSON 객체 아님 → parse', () => {
+    for (const s of [500, 502, 503, 404, 301]) assert.equal(classifyResponseFailure(s), 'http')
+    for (const s of [200, 204]) assert.equal(classifyResponseFailure(s), 'parse')
+  })
+  it('로그 한 줄: 원인·엔드포인트·상태·코드만(사번·비밀값 없음)', async () => {
+    const lines: string[] = []
+    const warn = console.warn
+    console.warn = (m: string) => void lines.push(m)
+    const restore = withEnv({ KTL_AUTH_AES_KEY: TEST_KEY, KTL_AUTH_BASE_URL: 'https://groupware.invalid/' })
+    try {
+      assert.equal(logUpstreamFailure('dns', 'https://groupware.invalid/labview/api/authenticationuser?x=1', { code: 'ENOTFOUND' }), '[ktl] 그룹웨어 연결 실패 cause=dns endpoint=authenticationuser code=ENOTFOUND')
+      // 실제 경로: fetch가 DNS 오류로 실패 → 사용자 결과는 그대로 unreachable, 로그는 cause=dns
+      globalThis.fetch = (async () => { throw fetchFailed(e('ENOTFOUND')) }) as typeof fetch
+      assert.deepEqual(await verifyCredentials('E7777', 'secret-pw'), { ok: false, kind: 'unreachable', message: '인증 서버에 연결할 수 없습니다.' })
+      fakeFetch(502, '<html>Bad Gateway</html>')
+      assert.equal((await verifyOtp('E7777', '123456') as { kind: string }).kind, 'unreachable')
+      fakeFetch(200, '<html>maintenance</html>')
+      assert.equal((await verifyCredentials('E7777', 'secret-pw') as { kind: string }).kind, 'unreachable')
+      fakeFetch(200, '{"Success":"false"}')
+      assert.equal((await verifyCredentials('E7777', 'secret-pw') as { kind: string }).kind, 'rejected') // 거부는 로그 없음
+    } finally {
+      restore()
+      console.warn = warn
+    }
+    assert.deepEqual(lines.slice(1), [
+      '[ktl] 그룹웨어 연결 실패 cause=dns endpoint=authenticationuser code=ENOTFOUND',
+      '[ktl] 그룹웨어 연결 실패 cause=http endpoint=googleotp status=502',
+      '[ktl] 그룹웨어 연결 실패 cause=parse endpoint=authenticationuser status=200',
+    ])
+    for (const l of lines) assert.doesNotMatch(l, /E7777|e7777|secret-pw|123456|unit-test-dummy/)
   })
 })
 

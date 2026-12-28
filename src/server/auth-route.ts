@@ -38,5 +38,5 @@ export const authDeps: AuthDeps = {
   db: prisma,
   resolveUser: (loginId) => resolveKtlUser(ktlUserDb, loginId),
   findPasswordUser: (email) =>
-    prisma.user.findUnique({ where: { email }, select: { id: true, isActive: true, passwordHash: true } }),
+    prisma.user.findUnique({ where: { email }, select: { id: true, email: true, isActive: true, passwordHash: true, employeeNo: true, systemRole: true } }),
 }

@@ -2,7 +2,8 @@
  * 직접 노출 배치의 IP 판정: 소켓 원격 주소 preload + getClientIp.
  * 근거(원본 시험): work-library bf38b8d tests/peer-addr.test.ts → node:test. 차이: 이름 wbs, 엔트리포인트 구조(검사 블록이 db push 앞).
  *  - XFF·전용 헤더를 위조해도 IP가 바뀌지 않는다(실제 http 서버로 확인).
- *  - preload가 없는 프로세스에서는 전용 헤더를 믿지 않는다(null). 운영이면 로그인 경로를 503으로 막는다(fail closed).
+ *  - preload가 없는 프로세스에서는 전용 헤더를 믿지 않는다(null) → IP 단위 한도만 건너뜀(결정 B: 503 fail closed 제거).
+ *  - 전달 헤더(XFF·X-Real-IP)는 소켓 상대가 TRUSTED_PROXY_CIDRS(tls-edge)일 때만 믿는다(결정 B).
  */
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
@@ -19,6 +20,7 @@ import {
   ipSourceMissing,
   ipSourceMode,
   ipSourceNotice,
+  isTrustedProxy,
   normalizeIp,
   peerAddrHookInstalled,
   resolveClientIp,
@@ -78,42 +80,89 @@ describe('getClientIp — 모드 판정', () => {
     assert.equal(preload.normalizePeerAddr(undefined), '')
   })
   it('헤어핀(192.168.0.1)·사설 주소는 면제 없이 그 주소 그대로 — client-ip.ts에 사설 대역 분기 없음', () => {
-    for (const a of ['192.168.0.1', '172.25.0.1', '10.0.0.7']) assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: a }), PROD, true), { ok: true, ip: a })
+    for (const a of ['192.168.0.1', '172.25.0.1', '10.0.0.7']) assert.equal(resolveClientIp(h({ [PEER_ADDR_HEADER]: a }), PROD, true), a)
     assert.doesNotMatch(read('src/lib/client-ip.ts'), /192\.168|172\.(1[6-9]|2\d|3[01])\.|isPrivate|exempt/i)
   })
 })
 
-describe('fail closed: 운영인데 IP를 판정할 수 없으면 로그인 경로 503', () => {
-  it('production + preload 없음 + TRUST_PROXY 없음 → {ok:false}, 기동 경고', () => {
+describe('신뢰할 프록시(TRUSTED_PROXY_CIDRS) — 소켓 상대가 tls-edge일 때만 전달 헤더(결정 B)', () => {
+  const EDGE = { ...PROD, TRUSTED_PROXY_CIDRS: '10.42.7.9, ::ffff:10.42.8.0/120' }
+  it('비어 있으면 전달 헤더를 전혀 쓰지 않는다(소켓 주소 그대로)', () => {
+    assert.equal(isTrustedProxy('10.42.7.9', PROD), false)
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7', 'x-real-ip': '198.51.100.7' }), PROD, true), '10.42.7.9')
+  })
+  it('소켓 상대가 목록 안: XFF 오른쪽 값 → 없으면 X-Real-IP → 둘 다 없거나 이상하면 null(프록시 주소로 대신 세지 않음)', () => {
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, true), '198.51.100.7')
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '::ffff:10.42.8.20', 'x-forwarded-for': 'spoof, 198.51.100.9' }), EDGE, true), '198.51.100.9')
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-real-ip': '198.51.100.8' }), EDGE, true), '198.51.100.8')
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9' }), EDGE, true), null)
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': 'garbage' }), EDGE, true), null)
+  })
+  it('소켓 상대가 목록 밖(SNAT된 직접 요청이 노드 주소로 보여도): XFF·X-Real-IP 무시', () => {
+    for (const peer of ['10.42.7.10', '10.244.0.1', '203.0.113.5']) {
+      assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: peer, 'x-forwarded-for': '1.2.3.4', 'x-real-ip': '1.2.3.4' }), EDGE, true), peer)
+    }
+  })
+  it('TRUSTED_PROXY_CIDRS를 IPv6 넓은 표기(::/32 등)로 두어도 XFF를 믿지 않는다(무효 처리, 2차 리뷰 재현값)', () => {
+    for (const v of ['::/32', '::ffff:0:0/96', '0:0:0:0:0:ffff:0.0.0.0/96']) {
+      const env = { ...PROD, TRUSTED_PROXY_CIDRS: v }
+      assert.equal(isTrustedProxy('203.0.113.5', env), false, v)
+      assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '203.0.113.5', 'x-forwarded-for': '1.2.3.4' }), env, true), '203.0.113.5', v)
+      assert.match(trustProxyWarning(env, true) ?? '', /무시한 값/, v)
+    }
+  })
+  it('preload가 없으면 소켓 상대를 알 수 없으므로 전달 헤더도 쓰지 않는다(null)', () => {
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), EDGE, false), null)
+  })
+  it('LOGIN_IP_INTERNAL_CIDRS는 헤더 신뢰에 쓰이지 않는다(별개 설정)', () => {
+    const env = { ...PROD, LOGIN_IP_INTERNAL_CIDRS: '10.42.0.0/16' }
+    assert.equal(getClientIp(h({ [PEER_ADDR_HEADER]: '10.42.7.9', 'x-forwarded-for': '198.51.100.7' }), env, true), '10.42.7.9')
+    assert.doesNotMatch(read('src/lib/client-ip.ts'), /from '[^']*ip-budget'|env\.LOGIN_IP_INTERNAL_CIDRS|\[INTERNAL_CIDRS_ENV\]/)
+  })
+  it('기동 로그: 신뢰 프록시 안내, 잘못된 값·TRUST_PROXY=1 동시 설정 경고', () => {
+    assert.match(ipSourceNotice(EDGE, true) ?? '', /신뢰 프록시\(10\.42\.7\.9\/32, 10\.42\.8\.0\/24\)/)
+    assert.match(trustProxyWarning({ ...PROD, TRUSTED_PROXY_CIDRS: '0.0.0.0/0' }, true) ?? '', /무시한 값: 0\.0\.0\.0\/0/)
+    assert.match(trustProxyWarning({ ...PROXY, TRUSTED_PROXY_CIDRS: '10.42.7.9' }, true) ?? '', /TRUST_PROXY=1이면/)
+  })
+})
+
+describe('IP를 모를 때: 막지 않고 IP 단위 한도만 건너뛴다(결정 B — 503 fail closed 제거)', () => {
+  it('production + preload 없음 + TRUST_PROXY 없음 → IP null, 기동 경고(503 언급 없음)', () => {
     assert.equal(ipSourceMissing(PROD, false), true)
-    assert.deepEqual(resolveClientIp(h({ [PEER_ADDR_HEADER]: '1.2.3.4' }), PROD, false), { ok: false })
-    assert.match(trustProxyWarning(PROD, false) ?? '', /503/)
+    assert.equal(resolveClientIp(h({ [PEER_ADDR_HEADER]: '1.2.3.4' }), PROD, false), null)
+    const w = trustProxyWarning(PROD, false) ?? ''
+    assert.match(w, /IP 단위 로그인 한도 없이 동작/)
+    assert.doesNotMatch(w, /503/)
     assert.equal(ipSourceNotice(PROD, false), null)
   })
-  it('preload 있음·TRUST_PROXY=1·개발이면 정상', () => {
+  it('preload 있음·TRUST_PROXY=1·개발이면 경고 없음', () => {
     assert.equal(ipSourceMissing(PROD, true), false)
     assert.equal(ipSourceMissing(PROXY, false), false)
-    assert.deepEqual(resolveClientIp(h({}), { NODE_ENV: 'development' }, false), { ok: true, ip: null })
+    assert.equal(trustProxyWarning(PROD, true), null)
+    assert.equal(resolveClientIp(h({}), { NODE_ENV: 'development' }, false), null)
     assert.match(ipSourceNotice(PROD, true) ?? '', /소켓 원격 주소/)
   })
-  it('무인증 로그인 처리 3개(사번·OTP·이메일)는 모두 resolveClientIp를 거치고 실패하면 503(getClientIp 직접 호출 없음)', () => {
+  it('무인증 로그인 처리 3개(사번·OTP·이메일)는 모두 resolveClientIp를 거치고, IP 때문에 503을 내지 않는다', () => {
     const s = read('src/lib/auth-handlers.ts')
     assert.match(s, /return resolveClientIp\(req\.headers,/)
-    assert.equal((s.match(/if \(!ip\.ok\) return err\(503, CLIENT_IP_UNAVAILABLE_MESSAGE\)/g) ?? []).length, 3)
-    assert.doesNotMatch(s, /getClientIp\(/)
+    assert.equal((s.match(/const ip = ipOf\(req, deps\)/g) ?? []).length, 3)
+    assert.doesNotMatch(s, /getClientIp\(|CLIENT_IP_UNAVAILABLE/)
   })
 })
 
 describe('이미지·엔트리포인트·매니페스트', () => {
-  it('Dockerfile이 preload를 복사, .dockerignore가 scripts를 빼지 않음, 엔트리포인트가 NODE_OPTIONS로 걸고 없으면 기동 거부', () => {
+  it('Dockerfile이 preload를 복사, .dockerignore가 scripts를 빼지 않음, 엔트리포인트가 NODE_OPTIONS로 건다(없으면 경고만 — 결정 B)', () => {
     assert.match(read('Dockerfile'), /COPY scripts\/peer-addr-preload\.cjs \/app\/peer-addr-preload\.cjs/)
     assert.match(read('Dockerfile'), /ENTRYPOINT \["\/app\/docker-entrypoint\.sh"\]/)
     const di = read('.dockerignore').split('\n').map((l) => l.trim())
     assert.ok(!di.some((l) => l === 'scripts' || l === 'scripts/' || l === '*.cjs' || l === '**/*.cjs'), '.dockerignore가 preload를 빼면 안 된다')
     const ep = read('docker-entrypoint.sh')
     assert.match(ep, /export NODE_OPTIONS="--require \/app\/peer-addr-preload\.cjs\$\{NODE_OPTIONS:\+ \$NODE_OPTIONS\}"/)
-    assert.match(ep, /\[ ! -f \/app\/peer-addr-preload\.cjs \] && \[ "\$\{TRUST_PROXY:-\}" != "1" \]; then[\s\S]{0,300}exit 1/)
-    // 필수 설정 검사 3개는 db push보다 앞(설정이 틀린 파드는 스키마를 건드리지 않는다), preload 설치는 exec 직전
+    // 결정 B·E: preload·KTL 키 검사는 경고만(exit 없음). exit 1은 AUTH_SECRET 검사 하나뿐.
+    const code = ep.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n')
+    assert.equal((code.match(/exit 1/g) ?? []).length, 1)
+    assert.match(code, /AUTH_SECRET 이 없거나 32바이트 미만[^\n]*\n\s*exit 1/)
+    // 설정 검사 3개는 db push보다 앞(AUTH_SECRET이 틀린 파드는 스키마를 건드리지 않는다), preload 설치는 exec 직전
     const push = ep.indexOf('db push --skip-generate')
     for (const k of ['KTL_AUTH_AES_KEY 가 설정되지', 'AUTH_SECRET 이 없거나', 'peer-addr-preload.cjs 가 없고']) {
       assert.ok(ep.indexOf(k) > 0 && ep.indexOf(k) < push, k)
@@ -140,12 +189,14 @@ describe('이미지·엔트리포인트·매니페스트', () => {
     const di = read('.dockerignore').split('\n').map((l) => l.trim())
     assert.ok(!di.some((l) => ['*.sql', '**/*.sql', 'prisma', 'prisma/'].includes(l)), '.dockerignore가 prisma SQL을 빼면 안 된다')
   })
-  it('k8s 매니페스트가 command/args로 엔트리포인트를 우회하지 않고, KTL 키 Secret 참조가 optional이 아니다', () => {
+  it('k8s 매니페스트: command/args 우회 없음, KTL 키 Secret 참조는 optional(결정 E), 그룹웨어 hostAliases(결정 A), TLS 검증 끄는 설정 없음, TRUST_PROXY 없음', () => {
     const app = read('k8s/app.yaml')
     assert.doesNotMatch(app, /^\s*(command|args):/m)
     const ktl = app.slice(app.indexOf('- name: KTL_AUTH_AES_KEY'), app.indexOf('- name: KTL_AUTH_BASE_URL'))
-    assert.match(ktl, /key: KTL_AUTH_AES_KEY/)
-    assert.doesNotMatch(ktl, /optional/)
+    assert.match(ktl, /key: KTL_AUTH_AES_KEY\s+optional: true/)
+    assert.match(app, /hostAliases:\s+- ip: "203\.243\.174\.57"\s+hostnames:\s+- "mobile\.ktl\.re\.kr"/)
+    assert.doesNotMatch(app, /NODE_TLS_REJECT_UNAUTHORIZED|rejectUnauthorized/)
+    assert.doesNotMatch(app, /^\s*- name: TRUST_PROXY\b/m)
     assert.doesNotMatch(read('docker-compose.yml'), /^\s*(command|entrypoint):/m)
   })
 })
@@ -194,20 +245,21 @@ describe('엔트리포인트·preload 실행', () => {
     return f
   }
   const secret = 'x'.repeat(40) // 길이 검사용 더미(서명에 쓰지 않음)
+  // cwd = 임시 디렉터리 → 검사를 통과하면 다음 단계(prisma db execute)는 node_modules가 없어 실패한다(실제 DB를 건드리지 않음).
   const run = (script: string, env: Record<string, string>) =>
-    spawnSync('sh', [script, 'true'], { env: { PATH: process.env.PATH ?? '', ...env } as unknown as NodeJS.ProcessEnv, encoding: 'utf8' })
+    spawnSync('sh', [script, 'true'], { cwd: path.dirname(script), env: { PATH: process.env.PATH ?? '', ...env } as unknown as NodeJS.ProcessEnv, encoding: 'utf8' })
+  const PASSED_CHECKS = /Prisma pre-push SQL/
 
-  it('preload가 없고 TRUST_PROXY도 아니면 exit 1 + 안내(db push 전)', { skip: !hasSh }, () => {
+  it('결정 B: preload가 없고 TRUST_PROXY도 아니면 경고만 하고 다음 단계(스키마)로 간다', { skip: !hasSh }, () => {
     const r = run(copyWithApp(tmp()), { KTL_AUTH_AES_KEY: 'entrypoint-test-dummy', AUTH_SECRET: secret })
-    assert.equal(r.status, 1)
-    assert.match(r.stderr, /peer-addr-preload\.cjs 가 없고 TRUST_PROXY=1도 아닙니다/)
-    assert.doesNotMatch(r.stdout, /db push/)
+    assert.match(r.stderr, /경고: .*peer-addr-preload\.cjs 가 없고 TRUST_PROXY=1도 아닙니다/)
+    assert.match(r.stdout, PASSED_CHECKS)
   })
-  it('KTL_AUTH_AES_KEY가 없거나 공백이면 exit 1', { skip: !hasSh }, () => {
+  it('결정 E: KTL_AUTH_AES_KEY가 없거나 공백이어도 경고만 하고 다음 단계로 간다', { skip: !hasSh }, () => {
     for (const k of ['', '   ']) {
       const r = run(copyWithApp(tmp()), { KTL_AUTH_AES_KEY: k, AUTH_SECRET: secret, TRUST_PROXY: '1' })
-      assert.equal(r.status, 1)
-      assert.match(r.stderr, /KTL_AUTH_AES_KEY 가 설정되지 않았습니다/)
+      assert.match(r.stderr, /경고: KTL_AUTH_AES_KEY 가 설정되지 않았습니다/)
+      assert.match(r.stdout, PASSED_CHECKS)
     }
   })
   it('AUTH_SECRET이 없거나 32바이트 미만이면 exit 1', { skip: !hasSh }, () => {
@@ -215,6 +267,7 @@ describe('엔트리포인트·preload 실행', () => {
       const r = run(copyWithApp(tmp()), { KTL_AUTH_AES_KEY: 'entrypoint-test-dummy', AUTH_SECRET: s, TRUST_PROXY: '1' })
       assert.equal(r.status, 1, JSON.stringify(s))
       assert.match(r.stderr, /AUTH_SECRET 이 없거나 32바이트 미만/)
+      assert.doesNotMatch(r.stdout, PASSED_CHECKS)
     }
   })
   it('node --require preload로 띄운 프로세스에 훅 표식이 선다(엔트리포인트가 거는 방식과 같음)', () => {

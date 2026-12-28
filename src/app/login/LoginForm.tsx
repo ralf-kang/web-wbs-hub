@@ -3,13 +3,14 @@
 /**
  * 로그인 화면.
  *  - '임직원(사번)' 탭(기본): KTL 그룹웨어 사원번호·비밀번호 → Google OTP 2단계(/api/auth/ktl/login → /api/auth/ktl/otp).
- *    (KTL_AUTH_AES_KEY는 기동 필수라 이 탭은 항상 보인다.)
+ *    KTL_AUTH_AES_KEY가 없으면(결정 E) 탭은 보이되 '현재 사용할 수 없음' 안내만 표시하고 기본 탭은 '이메일'.
+ *  - http로 열렸으면 탭과 무관하게 https 주소 사용을 권하는 안내 한 줄(결정 D — 강제 리다이렉트 없음).
  *  - '이메일' 탭: 기존 이메일·비밀번호 로그인(/api/auth/login).
  *  - 모든 요청은 fetch + JSON(서버가 Content-Type·Origin을 검사 — CSRF). 오류 본문은 { error }(거부는 서버 고정 문구).
  *  - next는 서버에서 같은 출처 경로로 검사한 값(src/lib/next-path.ts).
  * 근거(원본 UX): projects/work-library/src/app/login/LoginForm.tsx (KTL 2단계 부분)
  */
-import { useRef, useState } from 'react'
+import { useRef, useState, useSyncExternalStore } from 'react'
 import { useRouter } from 'next/navigation'
 import { FileSpreadsheet, IdCard, Lock, Mail } from 'lucide-react'
 
@@ -33,9 +34,13 @@ const LABEL = 'block text-xs font-semibold text-slate-700 mb-1.5'
 const PRIMARY =
   'w-full rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition'
 
-export function LoginForm({ next }: { next: string }) {
+const noopSubscribe = () => () => {}
+
+export function LoginForm({ next, ktlEnabled }: { next: string; ktlEnabled: boolean }) {
   const router = useRouter()
-  const [tab, setTab] = useState<Tab>('ktl')
+  const [tab, setTab] = useState<Tab>(ktlEnabled ? 'ktl' : 'email')
+  // 브라우저 주소가 http인가(서버 렌더 때는 false — 하이드레이션 후 반영)
+  const isHttp = useSyncExternalStore(noopSubscribe, () => window.location.protocol === 'http:', () => false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -162,7 +167,18 @@ export function LoginForm({ next }: { next: string }) {
           </div>
         )}
 
-        {tab === 'ktl' ? (
+        {/* 탭과 무관 — 이메일 로그인도 비밀번호를 보낸다(2차 리뷰) */}
+        {isHttp && (
+          <p className="mb-4 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800">
+            보안 연결이 아닙니다. 비밀번호를 입력하기 전에 https 주소로 접속해 주세요.
+          </p>
+        )}
+
+        {tab === 'ktl' && !ktlEnabled ? (
+          <p role="status" className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-3 text-sm text-slate-600">
+            임직원(사번) 로그인을 현재 사용할 수 없습니다. 관리자에게 문의해 주세요.
+          </p>
+        ) : tab === 'ktl' ? (
           ktlStep === 1 ? (
             <form onSubmit={handleKtlStep1} className="space-y-4">
               <div>
@@ -243,6 +259,10 @@ export function LoginForm({ next }: { next: string }) {
           )
         ) : (
           <form onSubmit={handleEmailSubmit} className="space-y-4">
+            {/* 고정 안내(계정별로 바뀌지 않음 — 응답 차이로 계정 존재 여부가 드러나지 않게). 사번이 연결된 계정은 서버가 이메일 로그인을 거부한다. */}
+            <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+              사번이 있는 임직원은 &lsquo;임직원(사번)&rsquo; 탭으로 로그인해 주세요. 이메일 로그인은 사번이 없는 외부 참여자용입니다.
+            </p>
             <div>
               <label htmlFor="login-email" className={LABEL}>이메일</label>
               <div className="relative">

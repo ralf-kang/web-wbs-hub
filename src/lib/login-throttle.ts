@@ -18,11 +18,12 @@
  *    돌려준다. 잠금 키는 사번 단위라 경합으로 밀려나는 것은 그 사번뿐이다(그 사번은 어차피 실패 3회로 잠글 수 있다 — 새 피해 없음).
  *    전역·IP 행은 사번 트랜잭션 밖에서 단일 UPDATE로만 건드리므로 서로 다른 사번이 한 행을 두고 줄 서지 않는다.
  *    프로세스 내 게이트가 로그인 경로의 동시 DB 작업 수를 고정한다(./login-gate.ts).
- *  - 클라이언트 IP: 소켓 원격 주소(preload) 또는 TRUST_PROXY=1의 XFF(src/lib/client-ip.ts). 모르면 IP 버킷은 건너뛴다.
+ *  - 클라이언트 IP: 소켓 원격 주소(preload), 소켓 상대가 TRUSTED_PROXY_CIDRS(tls-edge)면 전달 헤더, 또는 TRUST_PROXY=1의 XFF(src/lib/client-ip.ts).
+ *    모르면 IP 버킷은 건너뛴다. LOGIN_IP_INTERNAL_CIDRS 대역(SNAT 주소)도 IP 버킷·게이트 IP당 자리를 건너뛴다(src/lib/ip-budget.ts).
  */
 import type { PrismaClient } from '@prisma/client'
 import { ConcurrencyGate, type GateOptions } from './login-gate'
-import { ipBudget } from './ip-budget'
+import { ipBudget, isInternalIp } from './ip-budget'
 import { consumeRateLimit, decrementBucket, incrementBucket, maybeCleanup, peekBucket } from './rate-limit'
 import { dbClock, shortLockTimeout, tryAdvisoryXactLock } from './locks'
 
@@ -82,6 +83,15 @@ export const LOGIN_GATE_OPTIONS: { db: GateOptions; upstream: GateOptions } = {
   upstream: { concurrency: 8, maxQueue: 256, maxWaitMs: 3000, maxPerIp: 4 },
 }
 
+/**
+ * 시스템 관리자 예외 계정(ADMIN_EMAIL)의 이메일 로그인 규칙(2026-12-28 총괄 결정): 하루 한도(id-day 10회)만 뺀다.
+ * 롤링 30분 3회·IP·전역·연결 실패 한도는 이메일 로그인과 같다. 이유: 하루 한도는 남이 관리자 주소로 10번 틀려 주기만 하면
+ * 관리자를 하루 종일 잠글 수 있다(유일한 비상 입구가 막힘). 대신 주소당 대입 상한이 하루 10회 → 30분 3회(하루 최대 144회)로 늘어나므로
+ * 관리자 비밀번호는 길고 무작위여야 한다(24자 이상 무작위 — 배포 문서).
+ * 적용 판정은 입력 이메일 = ADMIN_EMAIL(정규화)로만 한다(src/lib/auth-handlers.ts handlePasswordLogin).
+ */
+export const PASSWORD_ADMIN_RULE: Rule = { ...LOGIN_THROTTLE.password, idDayFails: undefined }
+
 export interface LoginGates {
   db: ConcurrencyGate
   upstream: ConcurrencyGate
@@ -112,6 +122,7 @@ function wideKeys(scope: LoginScope, ip: string | null, r: Rule): BucketKey[] {
   const out: BucketKey[] = []
   if (r.globalFails && r.globalWindowSec) out.push({ key: `login-fail:${scope}:global`, limit: r.globalFails, windowSec: r.globalWindowSec })
   // IP 버킷만 헤어핀 승수(ipBudget) — 전역·식별자 버킷에는 곱하지 않는다.
+  // 클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS)은 attemptLogin이 ip를 null로 바꿔 넘기므로 여기 오지 않는다.
   if (ip) out.push({ key: `login-fail:${scope}:ip:${ip}`, limit: ipBudget(r.ipFails, ip), windowSec: r.ipWindowSec })
   return out
 }
@@ -241,8 +252,10 @@ export type LoginAttemptResult<T> =
   | { kind: 'done'; outcome: UpstreamOutcome; value: T }
 
 export interface AttemptOptions {
-  /** 시험용 규칙 덮어쓰기(창 길이·한도). */
+  /** 규칙 덮어쓰기(창 길이·한도). 운영에서는 관리자 예외(PASSWORD_ADMIN_RULE)에만 쓴다. 그 밖은 시험용. */
   rule?: Rule
+  /** 설정 env(LOGIN_IP_INTERNAL_CIDRS 판정). 라우트는 deps.env를 넘긴다. 기본 process.env. */
+  env?: Record<string, string | undefined>
   /** 시험용 게이트 주입. */
   gates?: LoginGates
 }
@@ -257,7 +270,10 @@ export async function attemptLogin<T>(
   upstream: () => Promise<{ outcome: UpstreamOutcome; value: T }>,
   opts: AttemptOptions = {},
 ): Promise<LoginAttemptResult<T>> {
-  const { scope, id, ip } = input
+  const { scope, id } = input
+  // IP 단위 한도(IP 버킷·게이트 IP당 자리)에 쓸 주소. 클러스터 내부 대역(LOGIN_IP_INTERNAL_CIDRS, SNAT 주소)이면 null —
+  // IP를 모를 때와 똑같이 IP 단위 한도만 건너뛴다(식별자·전역 한도는 그대로). 판정은 여기 한 곳에서만 한다.
+  const ip = input.ip !== null && !isInternalIp(input.ip, opts.env ?? process.env) ? input.ip : null
   const rule = opts.rule ?? LOGIN_THROTTLE[scope]
   const gates = opts.gates ?? LOGIN_GATES
   const g = await gates.upstream.run(ip, async (): Promise<LoginAttemptResult<T>> => {

@@ -11,9 +11,10 @@
 | 임직원 사번·비밀번호(그룹웨어) | 사번당 **임의의 30분 구간 3회**, 하루 10회 | `'login-fail:ktl:id:'` · `'login-fail:ktl:id-day:'` + 사번 |
 | 임직원 Google OTP | 사번당 10분 5회, 하루 20회(초과하면 pending 쿠키도 지워 1단계부터 다시) | `'login-fail:otp:id:'` · `'login-fail:otp:id-day:'` + 사번 |
 | 이메일·비밀번호 | 이메일당 임의의 30분 구간 3회, 하루 10회 | `'login-fail:password:id:'` · `'login-fail:password:id-day:'` + 이메일 |
+| 이메일·비밀번호 — **`ADMIN_EMAIL` 주소만** | 임의의 30분 구간 3회(**하루 한도 없음**, 2026-12-28 결정) | `'login-fail:password:id:'` + 관리자 이메일(`id-day` 행은 생기지 않음) |
 | 전사(사번·비밀번호 전체) | 5분 100회 실패 → **전원** 막힘(인스턴스당 동시 경합으로 최대 8회 더) | `'login-fail:ktl:global'` |
 | 전사(이메일 로그인 전체) | 5분 100회 실패 → 이메일 로그인 전원 막힘 | `'login-fail:password:global'` |
-| 클라이언트 IP별 | IP당 10분 30회 실패(헤어핀 주소 `192.168.0.1`만 5배 150회) | `'login-fail:ktl:ip:'` · `'login-fail:otp:ip:'` · `'login-fail:password:ip:'` + IP |
+| 클라이언트 IP별 | IP당 10분 30회 실패(헤어핀 주소 `192.168.0.1`만 5배 150회). `LOGIN_IP_INTERNAL_CIDRS` 대역 주소는 IP 한도 없음(행이 생기지 않음), IP를 모를 때도 없음 | `'login-fail:ktl:ip:'` · `'login-fail:otp:ip:'` · `'login-fail:password:ip:'` + IP |
 | 그룹웨어 연결 실패 | 사번당 30분 10회 `unreachable` → 그 사번 막힘(실패 횟수와 별개) | `'login-unreach:ktl:id:'` · `'login-unreach:otp:id:'` (· `'login-unreach:password:id:'` — 이메일 경로는 외부 호출이 없어 실제로는 생기지 않음) |
 
 - 사번·이메일은 입력값을 NFKC 정규화 → 앞뒤 **모든 공백** 제거 → 소문자 → 앞 128자로 바꿔 키로 쓴다(예: ` AB12 ` → `ab12`).
@@ -100,6 +101,32 @@ COMMIT;
 SQL
 ```
 
+### 비상 절차: 관리자 이메일 로그인 잠금 해제 SQL
+
+시스템 관리자(`ADMIN_EMAIL`, `systemRole = ADMIN`)가 이메일 로그인에서 429로 막혔고 다른 관리자 입구가 없을 때.
+관리자 주소는 하루 한도가 없으므로 **막히는 것은 30분 롤링 3회뿐**이다(최대 60분 기다리면 풀린다). 기다릴 수 없을 때만 쓴다.
+
+1. **본인 확인**(전화·대면)을 먼저 한다. 반복해서 잠긴다면 누군가 관리자 주소로 대입 중이다 — 풀기 전에 비밀번호를 24자 이상 무작위로 바꿀 것을 검토한다.
+2. 아래 SQL은 ②와 같은 키 규칙으로 **관리자 이메일 하나의 이메일 로그인 버킷만** 0으로 만든다(`-v id='<ADMIN_EMAIL 값>'`). 결과에 행이 없으면 잠긴 것이 아니다
+   (전역 `login-fail:password:global`이나 IP 버킷이 원인이면 ③·④).
+```sh
+cat <<'SQL' | wbs_psql -v id='<ADMIN_EMAIL 값>' -f -
+SELECT left(lower(regexp_replace(normalize(:'id', NFKC), '^[[:space:]]+|[[:space:]]+$', '', 'g')), 128) AS tid \gset
+-- 대상이 실제 시스템 관리자 계정인지 먼저 확인(행 1개, systemRole = ADMIN, isActive = true여야 한다)
+SELECT id, email, "systemRole", "isActive", ("employeeNo" IS NOT NULL) AS linked FROM "User" WHERE lower(email) = :'tid';
+BEGIN;
+SELECT key, window_start, count FROM public.rate_limit_buckets
+ WHERE key IN ('login-fail:password:id:' || :'tid', 'login-fail:password:id-day:' || :'tid') AND count > 0;
+UPDATE public.rate_limit_buckets
+   SET count = 0, updated_at = (now() AT TIME ZONE 'UTC')
+ WHERE key IN ('login-fail:password:id:' || :'tid', 'login-fail:password:id-day:' || :'tid') AND count > 0;
+COMMIT;
+SQL
+```
+- `id-day` 키는 관리자 주소에는 원래 생기지 않는다(예외 적용 전 기록이 남아 있을 때를 위해 함께 지정).
+- 관리자 계정도 사번 연결 여부와 무관하게 이메일 로그인이 허용된다(예외). 다른 ADMIN 계정은 사번이 연결돼 있으면 이메일 로그인이 거부된다 — 잠금이 아니라 정책이므로 이 SQL로 풀리지 않는다.
+- 누가·언제·왜 풀었는지 운영 기록에 남긴다.
+
 ## 4. 푼 뒤 확인
 
 - ①·②: 같은 키 목록으로 `SELECT count(*) … AND count > 0` 결과가 `0`이면 해제된 것.
@@ -120,6 +147,13 @@ SQL
 
 ## 6. 배치 전제(IP 판정) — 확인 필요
 
-- 클라이언트 IP는 소켓 원격 주소(이미지의 `peer-addr-preload.cjs`)로만 판정한다(`X-Forwarded-For` 무시). XFF를 덮어쓰는 프록시 뒤라면 `TRUST_PROXY=1`(+`TRUST_PROXY_HOPS`).
-- **현재 매니페스트는 NodePort + `externalTrafficPolicy` 미지정(=Cluster)** 이다. 이 정책은 다른 노드로 넘길 때 SNAT하므로 소켓 주소가 노드 주소로 바뀔 수 있다. 그러면 IP 버킷(10분 30회)과 로그인 게이트 IP당 자리(4)가 **사실상 전사 공용 한도**가 된다. 배포 전 실제 소켓 주소를 확인할 것(기동 로그의 `[auth] 클라이언트 IP = …` 안내와 429 발생 IP).
+- 클라이언트 IP는 소켓 원격 주소(이미지의 `peer-addr-preload.cjs`)로 판정한다. 전달 헤더(`X-Forwarded-For` 오른쪽 값, 없으면 `X-Real-IP`)는
+  **소켓 상대가 `TRUSTED_PROXY_CIDRS`(tls-edge 주소)일 때만** 쓴다. 기본은 비어 있음 = 헤더를 전혀 쓰지 않음.
+  **tls-edge 주소만 정확히 넣을 수 있을 때만 설정한다. 확인 전에는 비워 두고 사번 기준 한도를 주 장치로 삼는다.**
+- IP를 모르면(preload 없음 등) 로그인을 막지 않고 IP 버킷만 건너뛴다(2026-12-28 결정 B — 이전의 503 fail closed 제거).
+- **현재 매니페스트는 NodePort + `externalTrafficPolicy: Cluster`** 다. 다른 노드로 넘길 때 SNAT하므로 소켓 주소가 노드 주소로 바뀔 수 있다. 그러면 IP 버킷(10분 30회)과 로그인 게이트 IP당 자리(4)가 **사실상 전사 공용 한도**가 된다.
+  기동 로그의 `[auth] 클라이언트 IP …` 안내와 429 발생 IP로 SNAT 주소를 확인한 뒤 `LOGIN_IP_INTERNAL_CIDRS`에 좁게 넣으면 그 주소는 IP 한도에서 빠진다(사번·이메일·전역 한도는 그대로).
+  `LOGIN_IP_INTERNAL_CIDRS`는 헤더를 믿게 하지 않는다(`TRUSTED_PROXY_CIDRS`와 별개).
+- `TRUSTED_PROXY_CIDRS`가 비어 있는 동안 https 요청은 모두 tls-edge 소켓 주소 하나로 보인다 → https 사용자 전원이 IP 버킷 하나와 게이트 IP당 자리 4개를 나눠 쓴다
+  (동시 5번째 https 로그인이 429 혼잡). 신뢰 프록시 주소가 확정될 때까지 관측한 tls-edge 소켓 주소를 `LOGIN_IP_INTERNAL_CIDRS`에 넣는다.
 - 헤어핀 5배 주소 `192.168.0.1`은 원본(.20) 망 기준값이다. 이 클러스터 망에서 맞는 주소인지 **미확인**.

@@ -9,3 +9,5 @@ export const PASSWORD_REJECTED_MESSAGE = '이메일 또는 비밀번호가 올�
 export const UPSTREAM_UNREACHABLE_MESSAGE = '인증 서버에 연결할 수 없습니다.'
 export const PENDING_INVALID_MESSAGE = '인증 세션이 만료되었거나 올바르지 않습니다. 처음부터 다시 시도해주세요.'
 export const BAD_REQUEST_MESSAGE = '잘못된 요청입니다.'
+/** 그룹웨어 키(KTL_AUTH_AES_KEY) 미설정 — 임직원 로그인 라우트 503(결정 E: 키가 없어도 서비스는 기동, 이메일 로그인은 동작). */
+export const KTL_UNAVAILABLE_MESSAGE = '임직원(사번) 로그인을 현재 사용할 수 없습니다. 관리자에게 문의해 주세요.'

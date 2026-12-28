@@ -16,5 +16,6 @@ export default async function LoginPage({
   const next = safeNextPath(sp.next)
   // 이미 로그인된 사용자(DB 재조회로 활성 확인)는 바로 이동
   if (await getCurrentUser()) redirect(next)
-  return <LoginForm next={next} />
+  // 결정 E: 그룹웨어 키가 없어도 서비스는 뜬다 — 임직원 탭에 '현재 사용할 수 없음'만 보여 준다(키 값 자체는 내려보내지 않음).
+  return <LoginForm next={next} ktlEnabled={!!process.env.KTL_AUTH_AES_KEY?.trim()} />
 }

@@ -7,7 +7,7 @@ import { before, beforeEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { hashPassword } from '../src/lib/auth'
 import { handleKtlLogin, handleKtlOtp, handlePasswordLogin, type AuthDeps, type AuthRequest, type AuthResult, type PasswordUserRow } from '../src/lib/auth-handlers'
-import { KTL_REJECTED_MESSAGE, OTP_REJECTED_MESSAGE, PASSWORD_REJECTED_MESSAGE } from '../src/lib/auth-messages'
+import { KTL_REJECTED_MESSAGE, KTL_UNAVAILABLE_MESSAGE, OTP_REJECTED_MESSAGE, PASSWORD_REJECTED_MESSAGE } from '../src/lib/auth-messages'
 import { PEER_ADDR_HEADER } from '../src/lib/client-ip'
 import type { UpstreamResult } from '../src/lib/ktl'
 import { PENDING_COOKIE, signPendingToken } from '../src/lib/ktl-pending'
@@ -18,7 +18,8 @@ import { createFakeDb, ensureTestAuthSecret } from './helpers/fake-db'
 
 const fake = createFakeDb()
 const ORIGIN = 'http://127.0.0.1:3099'
-const DEV = { NODE_ENV: 'development' }
+// 임직원 라우트는 키가 있어야 동작한다(결정 E). 실제 그룹웨어는 부르지 않으므로(verify 주입) 시험용 자리 값.
+const DEV = { NODE_ENV: 'development', KTL_AUTH_AES_KEY: 'route-test-dummy-key' }
 
 function req(body: unknown, opts: { cookies?: Record<string, string>; headers?: Record<string, string> } = {}): AuthRequest {
   const headers = new Headers({ 'content-type': 'application/json', origin: ORIGIN, host: '127.0.0.1:3099', ...(opts.headers ?? {}) })
@@ -117,16 +118,31 @@ describe('POST /api/auth/ktl/login — 사번·비밀번호', () => {
     assert.equal(up.calls.length, 0)
   })
 
-  it('운영인데 IP 판정 수단(preload·TRUST_PROXY)이 없으면 503(fail closed) — 그룹웨어 미호출', async () => {
+  it('결정 B: 운영인데 IP 판정 수단(preload·TRUST_PROXY)이 없어도 막지 않는다 — IP 버킷만 건너뛰고 사번 한도는 그대로', async () => {
+    const up = upstream(REJECT())
+    const env = { ...DEV, NODE_ENV: 'production' }
+    for (let i = 0; i < 3; i++) assert.equal((await handleKtlLogin(req({ loginId: 'E5005', password: 'x' }), deps({ verifyCredentials: up.fn, env, hookInstalled: false }))).status, 401)
+    assert.equal((await handleKtlLogin(req({ loginId: 'E5005', password: 'x' }), deps({ verifyCredentials: up.fn, env, hookInstalled: false }))).status, 429)
+    assert.equal(up.calls.length, 3)
+    assert.equal(fake.sum('login-fail:ktl:ip:'), 0)
+  })
+
+  it('결정 E: KTL_AUTH_AES_KEY가 없으면 사번·OTP 라우트 모두 503 안내 문구 — 한도 예약(attemptLogin)·그룹웨어 호출 없음', async () => {
     const up = upstream(OK)
-    const r = await handleKtlLogin(req({ loginId: 'E1', password: 'p' }), deps({ verifyCredentials: up.fn, env: { NODE_ENV: 'production' }, hookInstalled: false }))
-    assert.equal(r.status, 503)
+    const env = { NODE_ENV: 'production' }
+    const a = await handleKtlLogin(req({ loginId: 'E1', password: 'p' }), deps({ verifyCredentials: up.fn, env, hookInstalled: true }))
+    const c = { [PENDING_COOKIE]: await signPendingToken('E1') }
+    const b = await handleKtlOtp(req({ loginId: 'E1', otp: '123456' }, { cookies: c }), deps({ verifyOtp: up.fn, env: { ...env, KTL_AUTH_AES_KEY: '  ' }, hookInstalled: true }))
+    for (const r of [a, b]) assert.deepEqual([r.status, r.body, r.cookies], [503, { error: KTL_UNAVAILABLE_MESSAGE }, []])
     assert.equal(up.calls.length, 0)
+    assert.equal(fake.buckets.size, 0)
+    // CSRF 검사는 그보다 먼저(키 상태를 출처가 다른 요청에 알려 주지 않음)
+    assert.equal((await handleKtlLogin(req({ loginId: 'E1', password: 'p' }, { headers: { origin: 'http://evil.example' } }), deps({ env }))).status, 403)
   })
 
   it('IP는 소켓 주소(preload 헤더)로만 — X-Forwarded-For를 바꿔도 IP 버킷을 우회하지 못한다', async () => {
     const up = upstream(REJECT())
-    const prod = { NODE_ENV: 'production' }
+    const prod = { ...DEV, NODE_ENV: 'production' }
     let last: AuthResult | null = null
     for (let i = 0; i < 31; i++) {
       last = await handleKtlLogin(
@@ -214,10 +230,20 @@ describe('POST /api/auth/login — 이메일·비밀번호(같은 수준의 한�
   let users: Map<string, PasswordUserRow>
   let compares = 0
   before(async () => {
+    const h = await hashPassword('Correct-1')
+    const row = (id: string, email: string, o: Partial<PasswordUserRow> = {}): [string, PasswordUserRow] =>
+      [email, { id, email, isActive: true, passwordHash: h, employeeNo: null, systemRole: 'USER', ...o }]
     users = new Map([
-      ['hong@example.com', { id: 'u-hong', isActive: true, passwordHash: await hashPassword('Correct-1') }],
-      ['gone@example.com', { id: 'u-gone', isActive: false, passwordHash: await hashPassword('Correct-1') }],
-      ['20190001@ktl.re.kr', { id: 'u-ktl', isActive: true, passwordHash: null }],
+      row('u-hong', 'hong@example.com'),
+      row('u-gone', 'gone@example.com', { isActive: false }),
+      row('u-ktl', '20190001@ktl.re.kr', { passwordHash: null, employeeNo: '20190001' }),
+      // 사번이 연결됐는데 비밀번호가 남아 있는 계정(기존 @ktl.re.kr 계정 연결·관리자 재설정) — OTP 우회 차단 대상
+      row('u-linked', '20190002@ktl.re.kr', { employeeNo: '20190002' }),
+      // 시스템 관리자 예외 후보: 사번 있음/없음
+      row('u-boss', 'boss@example.com', { systemRole: 'ADMIN', employeeNo: '20000001' }),
+      row('u-root', 'root@example.com', { systemRole: 'ADMIN' }),
+      // ADMIN이지만 ADMIN_EMAIL이 아닌 사번 연결 계정 → 거부
+      row('u-admin2', 'admin2@example.com', { systemRole: 'ADMIN', employeeNo: '20000002' }),
     ])
   })
   const pdeps = (extra: Partial<AuthDeps> = {}) =>
@@ -266,7 +292,90 @@ describe('POST /api/auth/login — 이메일·비밀번호(같은 수준의 한�
     compares = 0
     assert.equal((await handlePasswordLogin(req({ email: 'hong@example.com', password: 'Correct-1' }, { headers: { 'content-type': 'application/x-www-form-urlencoded' } }), pdeps())).status, 415)
     assert.equal((await handlePasswordLogin(req({ email: 'hong@example.com', password: 'Correct-1' }, { headers: { origin: 'http://evil.example' } }), pdeps())).status, 403)
-    assert.equal((await handlePasswordLogin(req({ email: 'hong@example.com', password: 'Correct-1' }), pdeps({ env: { NODE_ENV: 'production' }, hookInstalled: false }))).status, 503)
     assert.equal(compares, 0)
+  })
+
+  it('결정 B·E: IP 판정 수단이 없거나 KTL 키가 없어도 이메일 로그인은 동작(IP 버킷만 건너뜀)', async () => {
+    const r = await handlePasswordLogin(req({ email: 'hong@example.com', password: 'Correct-1' }), pdeps({ env: { NODE_ENV: 'production' }, hookInstalled: false }))
+    assert.equal(r.status, 200)
+  })
+
+  it('결정 B: 소켓 상대가 TRUSTED_PROXY_CIDRS(tls-edge)이면 X-Forwarded-For 사용자 주소로 IP 버킷, 아니면 XFF 무시(소켓 주소)', async () => {
+    const env = { ...DEV, NODE_ENV: 'production', TRUSTED_PROXY_CIDRS: '10.20.30.40' }
+    const via = (peer: string, xff: string) => req({ email: 'nobody@example.com', password: 'x' }, { headers: { [PEER_ADDR_HEADER]: peer, 'x-forwarded-for': xff } })
+    await handlePasswordLogin(via('10.20.30.40', '198.51.100.7'), pdeps({ env, hookInstalled: true }))
+    assert.equal(fake.sum('login-fail:password:ip:198.51.100.7|'), 1)
+    await handlePasswordLogin(via('10.20.30.41', '198.51.100.8'), pdeps({ env, hookInstalled: true }))
+    assert.equal(fake.sum('login-fail:password:ip:198.51.100.8|'), 0)
+    assert.equal(fake.sum('login-fail:password:ip:10.20.30.41|'), 1)
+  })
+
+  describe('OTP 우회 차단 — 사번 연결 계정은 이메일 로그인 거부(시스템 관리자 예외 하나)', () => {
+    const ADMIN_ENV = (email: string) => ({ ...DEV, ADMIN_EMAIL: email })
+
+    it('사번 연결 계정의 **맞는** 비밀번호도 401 — 상태·본문·쿠키·bcrypt 비교 횟수·한도 계수가 틀린 비밀번호와 같다', async () => {
+      compares = 0
+      const right = await handlePasswordLogin(req({ email: '20190002@ktl.re.kr', password: 'Correct-1' }), pdeps())
+      const c1 = compares
+      const k1 = fake.sum('login-fail:password:id:20190002@ktl.re.kr|')
+      fake.reset()
+      compares = 0
+      const wrong = await handlePasswordLogin(req({ email: '20190002@ktl.re.kr', password: 'wrong' }), pdeps())
+      assert.deepEqual([right.status, right.body, right.cookies], [401, { error: PASSWORD_REJECTED_MESSAGE }, []])
+      assert.deepEqual([right.status, right.body, right.cookies], [wrong.status, wrong.body, wrong.cookies])
+      assert.equal(c1, 1)
+      assert.equal(compares, 1)
+      assert.equal(k1, 1)
+      assert.equal(fake.sum('login-fail:password:id:20190002@ktl.re.kr|'), 1)
+    })
+
+    it('ADMIN_EMAIL 관리자(사번 있음·없음 둘 다)는 성공 — 비교는 정규화(대소문자·공백)', async () => {
+      const a = await handlePasswordLogin(req({ email: 'boss@example.com', password: 'Correct-1' }), pdeps({ env: ADMIN_ENV(' Boss@Example.com ') }))
+      assert.equal(a.status, 200)
+      assert.deepEqual(await verifySessionToken(cookieOf(a, SESSION_COOKIE_NAME)!.value), { userId: 'u-boss' })
+      const b = await handlePasswordLogin(req({ email: 'ROOT@example.com', password: 'Correct-1' }), pdeps({ env: ADMIN_ENV('root@example.com') }))
+      assert.equal(b.status, 200)
+    })
+
+    it('ADMIN이지만 ADMIN_EMAIL이 아닌 사번 연결 계정은 거부, ADMIN_EMAIL이 비어 있으면 예외 없음', async () => {
+      const r = await handlePasswordLogin(req({ email: 'admin2@example.com', password: 'Correct-1' }), pdeps({ env: ADMIN_ENV('boss@example.com') }))
+      assert.deepEqual([r.status, r.body], [401, { error: PASSWORD_REJECTED_MESSAGE }])
+      const n = await handlePasswordLogin(req({ email: 'boss@example.com', password: 'Correct-1' }), pdeps({ env: DEV }))
+      assert.deepEqual([n.status, n.body], [401, { error: PASSWORD_REJECTED_MESSAGE }])
+    })
+
+    it('ADMIN_EMAIL 관리자도 30분 3회 실패 후 4번째는 맞는 비밀번호여도 429', async () => {
+      const env = ADMIN_ENV('boss@example.com')
+      for (let i = 0; i < 3; i++) assert.equal((await handlePasswordLogin(req({ email: 'boss@example.com', password: 'bad' }), pdeps({ env }))).status, 401)
+      assert.equal((await handlePasswordLogin(req({ email: 'boss@example.com', password: 'Correct-1' }), pdeps({ env }))).status, 429)
+    })
+
+    // 30분 창을 지나며 실패를 쌓는다(같은 UTC 날 안). 각 창: 3회 실패 → 4번째 429.
+    const cycles = async (email: string, env: Record<string, string>, n: number) => {
+      const t0 = Date.parse('2026-12-27T01:00:00Z')
+      const statuses: number[][] = []
+      for (let c = 0; c < n; c++) {
+        const now = new Date(t0 + c * 65 * 60_000) // 65분 간격 → 롤링 30분(직전 창 합산)도 지남
+        fake.knobs.clock = () => now
+        const row: number[] = []
+        for (let i = 0; i < 4; i++) row.push((await handlePasswordLogin(req({ email, password: 'bad' }), pdeps({ env }))).status)
+        statuses.push(row)
+      }
+      return statuses
+    }
+
+    it('관리자 예외 계정은 하루 한도(10회)가 없다: 창마다 4번째만 429, 하루 누적 12회 실패해도 다음 창에서 다시 401', async () => {
+      const s = await cycles('boss@example.com', ADMIN_ENV('boss@example.com'), 5)
+      assert.deepEqual(s, Array(5).fill([401, 401, 401, 429]))
+      assert.equal(fake.sum('login-fail:password:id-day:'), 0)
+      assert.equal(fake.sum('login-fail:password:id:boss@example.com|'), 15)
+    })
+
+    it('일반 계정(같은 env)은 기존대로 하루 10회에서 막힌다', async () => {
+      const s = await cycles('hong@example.com', ADMIN_ENV('boss@example.com'), 4)
+      assert.deepEqual(s.slice(0, 3), Array(3).fill([401, 401, 401, 429]))
+      assert.deepEqual(s[3], [401, 429, 429, 429]) // 10번째 실패까지 401, 11번째부터 하루 한도
+      assert.equal(fake.sum('login-fail:password:id-day:hong@example.com|'), 10)
+    })
   })
 })
