@@ -95,6 +95,20 @@ spec:
             secretKeyRef:
               name: web-wbs-hub-secret
               key: ADMIN_PASSWORD
+        # KTL 그룹웨어 임직원 로그인 AES 키(필수). Secret에 키가 없으면 파드가 뜨지 않는다(CreateContainerConfigError) —
+        # 키가 비어 있어도 엔트리포인트·instrumentation.ts가 기동을 거부한다(코드 기본값 없음).
+        - name: KTL_AUTH_AES_KEY
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: KTL_AUTH_AES_KEY
+        # 그룹웨어 인증 API 주소(선택, 없으면 https://mobile.ktl.re.kr)
+        - name: KTL_AUTH_BASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: web-wbs-hub-secret
+              key: KTL_AUTH_BASE_URL
+              optional: true
         ports:
         - containerPort: 3000
         volumeMounts:

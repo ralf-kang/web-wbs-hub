@@ -1,0 +1,127 @@
+/**
+ * KTL 그룹웨어 2단계 인증을 통과한 사원번호를 wbs-hub User에 연결한다(JIT 가입).
+ * 근거(원본): work-library bf38b8d src/lib/auth/resolve-user.ts `resolveKtlUser`의 **규칙** —
+ *   기존 계정 우선 매칭, 새 계정만 형식 검사(normalizeEmail), 이 경로로 관리자 권한을 새로 주지 않음.
+ * 이 저장소의 키 차이(기준 §6.3-7): 원본은 이메일만 키로 쓰지만 여기서는 `User.employeeNo`(unique)가 1차 키다.
+ *  1) 사번 정규화(NFKC → trim → 소문자). '@'·공백·제어문자 포함·빈 값·64자 초과는 거부
+ *  2) employeeNo 일치 계정 → 로그인(비활성이면 거부)
+ *  3) 없으면 email `${사번}@ktl.re.kr` 일치 계정 → 비활성이면 거부, 다른 사번이 이미 연결돼 있으면 거부, 아니면 employeeNo를 채워 연결
+ *  4) 없으면 자동 생성 — 새 주소가 normalizeEmail 형식 검사를 통과할 때만.
+ *     isActive true, systemRole USER(관리자 신규 부여 없음), 프로젝트 권한 없음, name=사번(그룹웨어가 이름을 주지 않음 — 사용자가 「내 정보」에서 수정),
+ *     passwordHash null(이메일 로그인·비밀번호 변경 불가)
+ *  - 동시 첫 로그인으로 unique 충돌(P2002)이 나면 처음부터 한 번 다시 조회한다(500 대신 기존 계정으로 로그인).
+ *  - 원본의 최고관리자 차단(isSuperAdminIdentity)·SEED_ADMIN 부여·감사 로그·lastLoginAt은 없다:
+ *    이 서비스에는 최고관리자 경로가 없고(총괄 결정), User에 lastLoginAt이 없으며 감사 로그(TaskAuditLog)는 작업 단위다.
+ * 테스트에서 가짜 DB를 넣기 위해 prisma 싱글턴 대신 db를 인자로 받는다(구조적 최소 타입).
+ */
+import { normalizeEmail } from './email'
+
+export const KTL_EMAIL_DOMAIN = 'ktl.re.kr'
+export const KTL_DISABLED_MESSAGE = '비활성화된 계정입니다. 관리자에게 문의하세요.'
+export const KTL_INVALID_ID_MESSAGE = '사원번호 형식이 올바르지 않습니다.'
+export const KTL_INVALID_EMAIL_MESSAGE = '계정 주소 형식이 올바르지 않아 새 계정을 만들 수 없습니다. 관리자에게 문의하세요.'
+export const KTL_CONFLICT_MESSAGE = '이 사원번호와 연결할 수 없는 계정입니다. 관리자에게 문의하세요.'
+
+export interface KtlUserRow {
+  id: string
+  isActive: boolean
+  employeeNo: string | null
+}
+
+export interface KtlUserDb {
+  user: {
+    findUnique(args: { where: { employeeNo: string } | { email: string } }): Promise<KtlUserRow | null>
+    update(args: { where: { id: string }; data: { employeeNo: string } }): Promise<KtlUserRow>
+    create(args: {
+      data: {
+        email: string
+        name: string
+        employeeNo: string
+        passwordHash: null
+        systemRole: 'USER'
+        isActive: true
+        mustChangePassword: false
+      }
+    }): Promise<KtlUserRow>
+  }
+}
+
+export type ResolveKtlUserResult =
+  | { kind: 'session'; userId: string; created: boolean }
+  | { kind: 'disabled'; message: string }
+  | { kind: 'invalid'; message: string }
+
+/** 사번 정규화: NFKC → trim → 소문자. '@'·공백·제어문자가 있거나 비었거나 64자를 넘으면 null. */
+export function normalizeEmployeeNo(raw: string): string | null {
+  const v = raw.normalize('NFKC').trim().toLowerCase()
+  if (!v || v.length > 64) return null
+  if (/[@\s]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return null
+  return v
+}
+
+export function ktlEmailFor(employeeNo: string): string {
+  return `${employeeNo}@${KTL_EMAIL_DOMAIN}`
+}
+
+/**
+ * 초대 링크 '비로그인 신규 가입'으로 `*@ktl.re.kr` 계정을 만들지 못하게 하는 판정.
+ * (그렇지 않으면 제3자가 남의 `사번@ktl.re.kr`을 비밀번호와 함께 선점 → 그 직원의 첫 KTL 로그인이 그 계정에 연결된다.)
+ */
+export function isKtlReservedEmail(email: string): boolean {
+  return email.normalize('NFKC').trim().toLowerCase().endsWith(`@${KTL_EMAIL_DOMAIN}`)
+}
+
+function isUniqueViolation(e: unknown): boolean {
+  return (e as { code?: string } | null)?.code === 'P2002'
+}
+
+async function resolveOnce(db: KtlUserDb, employeeNo: string): Promise<ResolveKtlUserResult> {
+  const byEmpNo = await db.user.findUnique({ where: { employeeNo } })
+  if (byEmpNo) {
+    if (!byEmpNo.isActive) return { kind: 'disabled', message: KTL_DISABLED_MESSAGE }
+    return { kind: 'session', userId: byEmpNo.id, created: false }
+  }
+
+  const email = ktlEmailFor(employeeNo)
+  const byEmail = await db.user.findUnique({ where: { email } })
+  if (byEmail) {
+    if (!byEmail.isActive) return { kind: 'disabled', message: KTL_DISABLED_MESSAGE }
+    // 이미 다른 사번이 연결된 계정이면 덮어쓰지 않는다(employeeNo 조회에서 안 잡혔으므로 다른 값).
+    if (byEmail.employeeNo && byEmail.employeeNo !== employeeNo) {
+      return { kind: 'invalid', message: KTL_CONFLICT_MESSAGE }
+    }
+    if (!byEmail.employeeNo) {
+      await db.user.update({ where: { id: byEmail.id }, data: { employeeNo } })
+    }
+    return { kind: 'session', userId: byEmail.id, created: false }
+  }
+
+  // 새 계정은 형식 검사를 통과한 주소로만(형식이 맞으면 normalizeEmail 결과는 email과 같은 문자열).
+  const validEmail = normalizeEmail(email)
+  if (!validEmail) return { kind: 'invalid', message: KTL_INVALID_EMAIL_MESSAGE }
+
+  const created = await db.user.create({
+    data: {
+      email: validEmail,
+      name: employeeNo,
+      employeeNo,
+      passwordHash: null,
+      systemRole: 'USER',
+      isActive: true,
+      mustChangePassword: false,
+    },
+  })
+  return { kind: 'session', userId: created.id, created: true }
+}
+
+export async function resolveKtlUser(db: KtlUserDb, loginId: string): Promise<ResolveKtlUserResult> {
+  const employeeNo = normalizeEmployeeNo(loginId)
+  if (!employeeNo) return { kind: 'invalid', message: KTL_INVALID_ID_MESSAGE }
+  try {
+    return await resolveOnce(db, employeeNo)
+  } catch (e) {
+    // 동시 첫 로그인(같은 사번 두 요청이 동시에 create/연결) → 먼저 끝난 쪽 계정으로 다시 조회.
+    if (!isUniqueViolation(e)) throw e
+    return resolveOnce(db, employeeNo)
+  }
+}

@@ -37,7 +37,12 @@ export async function PATCH(request: Request) {
       mustChangePassword?: boolean
     } = {}
 
-    if (parsed.data.name) updateData.name = parsed.data.name.trim()
+    // 이름 수정(이메일·KTL 계정 모두). KTL 계정은 첫 로그인 때 이름이 사번이다. 공백만 있는 이름은 거부.
+    if (parsed.data.name !== undefined) {
+      const name = parsed.data.name.trim()
+      if (!name) return NextResponse.json({ error: '이름을 입력해주세요.' }, { status: 400 })
+      updateData.name = name
+    }
     if (parsed.data.department !== undefined) {
       updateData.department = parsed.data.department.trim() || null
     }
@@ -45,6 +50,13 @@ export async function PATCH(request: Request) {
     if (parsed.data.newPassword) {
       const dbUser = await prisma.user.findUnique({ where: { id: user.id } })
       if (!dbUser) return NextResponse.json({ error: '사용자를 찾을 수 없습니다.' }, { status: 404 })
+      // KTL 임직원 로그인 전용 계정(passwordHash null)은 비밀번호를 쓰지 않는다 — 그룹웨어에서 관리
+      if (!dbUser.passwordHash) {
+        return NextResponse.json(
+          { error: '임직원(그룹웨어) 로그인 계정은 이 서비스에서 비밀번호를 변경할 수 없습니다. 그룹웨어에서 변경하세요.' },
+          { status: 400 }
+        )
+      }
       if (!dbUser.mustChangePassword) {
         if (!parsed.data.currentPassword) {
           return NextResponse.json({ error: '현재 비밀번호를 입력해주세요.' }, { status: 400 })

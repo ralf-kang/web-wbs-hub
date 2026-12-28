@@ -9,6 +9,10 @@ import {
   verifySessionToken,
 } from '../src/lib/auth'
 import { canComment, canEditWbs, canManageProject, hasMinRole } from '../src/lib/permissions'
+import { ensureTestAuthSecret } from './helpers/fake-db'
+
+// 서명 키는 실행 중 생성(32바이트 이상 — 코드 기본 키가 없어졌으므로 시험이 직접 넣는다)
+ensureTestAuthSecret()
 
 describe('auth and permissions', () => {
   it('signs and verifies JWT session tokens', async () => {

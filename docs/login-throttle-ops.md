@@ -1,0 +1,125 @@
+# 로그인 실패 한도 — 운영 절차(잠금 해제 SQL)
+
+> 근거: 기준 문서 `work-log/login-standard-3506-2026-12-28.md` §4·§6.3-14, 원본 work-library `docs/OPERATOR-HANDOVER.md` §13(bf38b8d).
+> 코드: `src/lib/login-throttle.ts`(규칙·키), `src/lib/rate-limit.ts`(저장), `src/lib/ip-budget.ts`(헤어핀 5배).
+> **관리 화면 해제 기능은 없다.** 한도는 DB(`public.rate_limit_buckets`)에 저장되므로 **파드를 재시작해도 풀리지 않는다.** 아래 SQL로만 푼다.
+
+## 1. 언제 잠기나
+
+| 경로 | 한도(실패만 셈) | 버킷 키(`rate_limit_buckets.key`) |
+|---|---|---|
+| 임직원 사번·비밀번호(그룹웨어) | 사번당 **임의의 30분 구간 3회**, 하루 10회 | `'login-fail:ktl:id:'` · `'login-fail:ktl:id-day:'` + 사번 |
+| 임직원 Google OTP | 사번당 10분 5회, 하루 20회(초과하면 pending 쿠키도 지워 1단계부터 다시) | `'login-fail:otp:id:'` · `'login-fail:otp:id-day:'` + 사번 |
+| 이메일·비밀번호 | 이메일당 임의의 30분 구간 3회, 하루 10회 | `'login-fail:password:id:'` · `'login-fail:password:id-day:'` + 이메일 |
+| 전사(사번·비밀번호 전체) | 5분 100회 실패 → **전원** 막힘(인스턴스당 동시 경합으로 최대 8회 더) | `'login-fail:ktl:global'` |
+| 전사(이메일 로그인 전체) | 5분 100회 실패 → 이메일 로그인 전원 막힘 | `'login-fail:password:global'` |
+| 클라이언트 IP별 | IP당 10분 30회 실패(헤어핀 주소 `192.168.0.1`만 5배 150회) | `'login-fail:ktl:ip:'` · `'login-fail:otp:ip:'` · `'login-fail:password:ip:'` + IP |
+| 그룹웨어 연결 실패 | 사번당 30분 10회 `unreachable` → 그 사번 막힘(실패 횟수와 별개) | `'login-unreach:ktl:id:'` · `'login-unreach:otp:id:'` (· `'login-unreach:password:id:'` — 이메일 경로는 외부 호출이 없어 실제로는 생기지 않음) |
+
+- 사번·이메일은 입력값을 NFKC 정규화 → 앞뒤 **모든 공백** 제거 → 소문자 → 앞 128자로 바꿔 키로 쓴다(예: ` AB12 ` → `ab12`).
+- 30분 한도는 **직전 30분 창의 실패도 합산**한다(창은 매시 00분·30분 시작) → 3회 실패 후 **최대 60분** 막힐 수 있다.
+- 하루 한도는 고정 창으로 **매일 KST 09:00(UTC 00:00)** 초기화.
+- 막힌 사용자 화면: 「로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.」(HTTP 429).
+- 「로그인 요청이 몰려 있습니다…」(HTTP 429)는 **잠금이 아니라 혼잡**(같은 식별자 동시 요청·동시 처리 상한·DB 커넥션 대기 초과)이다. DB에 남는 것이 없으니 해제할 것도 없다.
+- 그룹웨어 장애(5xx·4xx·HTML·빈 본문·타임아웃)는 실패로 세지 않고 503 「인증 서버에 연결할 수 없습니다」. 대신 연결 실패 상한(사번당 30분 10회)에 센다.
+- 막힌 요청은 그룹웨어에 닿지 않고 횟수도 늘지 않으므로 **기다리면 풀린다.** 해제는 기다릴 수 없을 때만.
+
+## 2. 실행 위치와 접속(Tanzu sandbox)
+
+- 대상: 네임스페이스 `sandbox`의 Postgres 파드(`deploy/web-wbs-hub-postgres`) → DB·계정은 Secret `web-wbs-hub-secret`의 `POSTGRES_DB`·`POSTGRES_USER`(값은 여기 적지 않는다) → 테이블 **`public.rate_limit_buckets`**(컬럼 `key` text, `window_start` timestamp(3) UTC, `count` integer, `updated_at` timestamp(3)).
+- 파드 안의 `psql`은 컨테이너 env(`POSTGRES_USER`·`POSTGRES_DB`)를 그대로 쓴다. 비밀번호를 명령줄에 쓰지 않는다. SQL은 **stdin으로** 넘긴다(`psql -c`는 `:'변수'`를 치환하지 않는다).
+  ```sh
+  wbs_psql() { kubectl exec -i -n sandbox deploy/web-wbs-hub-postgres -- sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 "$@"' sh "$@"; }
+  ```
+- (구 Docker Compose 배치라면 `docker exec -i web-wbs-hub-db psql -U <user> -d <db> -v ON_ERROR_STOP=1`.)
+
+## 3. 해제 SQL
+
+**`DELETE`가 아니라 `UPDATE … SET count = 0`** 을 쓴다(행이 남고 `updated_at`에 해제 시각이 흔적으로 남는다. 0인 행은 앱이 이틀 뒤 정리). 모든 예시는 `key`를 **정확히 일치(`IN`/`=`)** 로 지정한다. 조건절 없이 또는 `LIKE '%'`로 쓰지 않는다.
+
+**① 특정 사번 하나**(사번·비밀번호 + OTP, 30분·하루·연결 실패 모두). 먼저 `\gset`으로 앱과 같은 규칙의 키(`tid`)를 만든다(`btrim()`은 스페이스만 지우므로 쓰지 않는다):
+```sh
+cat <<'SQL' | wbs_psql -v id='<사번>' -f -
+SELECT left(lower(regexp_replace(normalize(:'id', NFKC), '^[[:space:]]+|[[:space:]]+$', '', 'g')), 128) AS tid \gset
+BEGIN;
+SELECT key, window_start, count FROM public.rate_limit_buckets
+ WHERE key IN ('login-fail:ktl:id:' || :'tid', 'login-fail:ktl:id-day:' || :'tid', 'login-unreach:ktl:id:' || :'tid',
+               'login-fail:otp:id:' || :'tid', 'login-fail:otp:id-day:' || :'tid', 'login-unreach:otp:id:' || :'tid')
+   AND count > 0;
+UPDATE public.rate_limit_buckets
+   SET count = 0, updated_at = (now() AT TIME ZONE 'UTC')
+ WHERE key IN ('login-fail:ktl:id:' || :'tid', 'login-fail:ktl:id-day:' || :'tid', 'login-unreach:ktl:id:' || :'tid',
+               'login-fail:otp:id:' || :'tid', 'login-fail:otp:id-day:' || :'tid', 'login-unreach:otp:id:' || :'tid')
+   AND count > 0;
+COMMIT;
+SQL
+```
+
+**② 특정 이메일 하나**(이메일·비밀번호 로그인). 키 규칙은 ①과 같다(`-v id='<이메일>'`):
+```sh
+cat <<'SQL' | wbs_psql -v id='<이메일>' -f -
+SELECT left(lower(regexp_replace(normalize(:'id', NFKC), '^[[:space:]]+|[[:space:]]+$', '', 'g')), 128) AS tid \gset
+BEGIN;
+SELECT key, window_start, count FROM public.rate_limit_buckets
+ WHERE key IN ('login-fail:password:id:' || :'tid', 'login-fail:password:id-day:' || :'tid', 'login-unreach:password:id:' || :'tid')
+   AND count > 0;
+UPDATE public.rate_limit_buckets
+   SET count = 0, updated_at = (now() AT TIME ZONE 'UTC')
+ WHERE key IN ('login-fail:password:id:' || :'tid', 'login-fail:password:id-day:' || :'tid', 'login-unreach:password:id:' || :'tid')
+   AND count > 0;
+COMMIT;
+SQL
+```
+
+**③ 전사 한도(전역 버킷)** — 장애나 대량 시도로 전원이 막혔을 때. 필요한 키만 남긴다:
+```sh
+cat <<'SQL' | wbs_psql -f -
+BEGIN;
+SELECT key, window_start, count FROM public.rate_limit_buckets
+ WHERE key IN ('login-fail:ktl:global', 'login-fail:password:global') AND count > 0;
+UPDATE public.rate_limit_buckets
+   SET count = 0, updated_at = (now() AT TIME ZONE 'UTC')
+ WHERE key IN ('login-fail:ktl:global', 'login-fail:password:global') AND count > 0;
+COMMIT;
+SQL
+```
+전역을 풀어도 개별 사번·이메일 잠금은 그대로다(필요하면 ①·②를 함께).
+
+**④ 특정 클라이언트 IP**(여러 사람이 한 주소를 쓰다 막혔을 때). IP는 로그의 소켓 주소 그대로(IPv4 `1.2.3.4`, IPv6 소문자):
+```sh
+cat <<'SQL' | wbs_psql -v ip='<IP>' -f -
+BEGIN;
+SELECT key, window_start, count FROM public.rate_limit_buckets
+ WHERE key IN ('login-fail:ktl:ip:' || lower(:'ip'), 'login-fail:otp:ip:' || lower(:'ip'), 'login-fail:password:ip:' || lower(:'ip'))
+   AND count > 0;
+UPDATE public.rate_limit_buckets
+   SET count = 0, updated_at = (now() AT TIME ZONE 'UTC')
+ WHERE key IN ('login-fail:ktl:ip:' || lower(:'ip'), 'login-fail:otp:ip:' || lower(:'ip'), 'login-fail:password:ip:' || lower(:'ip'))
+   AND count > 0;
+COMMIT;
+SQL
+```
+
+## 4. 푼 뒤 확인
+
+- ①·②: 같은 키 목록으로 `SELECT count(*) … AND count > 0` 결과가 `0`이면 해제된 것.
+- 전역: 행이 남아 있어도 막힌 것이 아니다. **현재 5분 창의 count가 100 이상**일 때만 막힌 상태:
+  ```sh
+  echo "SELECT count(*) FROM public.rate_limit_buckets WHERE key = 'login-fail:ktl:global' AND window_start = to_timestamp(floor(extract(epoch FROM now()) / 300) * 300) AT TIME ZONE 'UTC' AND count >= 100;" | wbs_psql -Atq -f -
+  ```
+- IP: 현재 10분 창(`300`→`600`)의 count가 30 이상(헤어핀 주소는 150 이상)일 때만 막힌 상태.
+- 그다음 사용자에게 다시 로그인해 보게 한다.
+
+## 5. 주의
+
+- **해제는 비밀번호 대입 창을 다시 여는 행위다.** 본인 확인(전화·대면) 없이 풀지 않는다.
+- 반복해서 잠기는 사번은 대입 공격 대상일 수 있다. 해제보다 원인 확인(로그의 429 빈도, 그룹웨어 쪽 AD 잠금 여부)이 먼저다.
+- **누가·언제·왜·무엇을 풀었는지 운영 기록에 남긴다**(DB에는 `updated_at`만 남는다).
+- 앱 한도는 회사 AD 계정 잠금과 별개다. AD에서 잠겼다면 이 SQL로 풀리지 않는다(그룹웨어·AD 관리자에게 요청).
+- 이 절차가 바꾸는 것은 `public.rate_limit_buckets`의 `count`·`updated_at`뿐이다. 다른 테이블은 건드리지 않는다.
+
+## 6. 배치 전제(IP 판정) — 확인 필요
+
+- 클라이언트 IP는 소켓 원격 주소(이미지의 `peer-addr-preload.cjs`)로만 판정한다(`X-Forwarded-For` 무시). XFF를 덮어쓰는 프록시 뒤라면 `TRUST_PROXY=1`(+`TRUST_PROXY_HOPS`).
+- **현재 매니페스트는 NodePort + `externalTrafficPolicy` 미지정(=Cluster)** 이다. 이 정책은 다른 노드로 넘길 때 SNAT하므로 소켓 주소가 노드 주소로 바뀔 수 있다. 그러면 IP 버킷(10분 30회)과 로그인 게이트 IP당 자리(4)가 **사실상 전사 공용 한도**가 된다. 배포 전 실제 소켓 주소를 확인할 것(기동 로그의 `[auth] 클라이언트 IP = …` 안내와 429 발생 IP).
+- 헤어핀 5배 주소 `192.168.0.1`은 원본(.20) 망 기준값이다. 이 클러스터 망에서 맞는 주소인지 **미확인**.

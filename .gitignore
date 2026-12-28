@@ -37,6 +37,8 @@ pnpm-debug.log*
 *.sqlite
 *.sqlite3
 *.sql
+# 엔트리포인트가 기동 때 실행하는 멱등 스키마 SQL — 이미지에 반드시 포함(tests/session-proxy.test.ts가 추적 여부 검사)
+!prisma/pre-push.sql
 *.dump
 
 # Temporary & OS files

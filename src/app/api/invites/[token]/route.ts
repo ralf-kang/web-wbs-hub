@@ -3,12 +3,14 @@ import { z } from 'zod'
 import { prisma } from '@/lib/prisma'
 import {
   SESSION_COOKIE_NAME,
+  SESSION_TTL_SECONDS,
   hashPassword,
   sha256Hex,
   shouldUseSecureCookie,
   signSessionToken,
 } from '@/lib/auth'
 import { getCurrentUser } from '@/server/auth-guard'
+import { isKtlReservedEmail } from '@/lib/ktl-user'
 
 async function findValidInvite(rawToken: string) {
   const tokenHash = sha256Hex(rawToken)
@@ -92,6 +94,13 @@ export async function POST(
         )
       }
       const email = parsed.data.email.trim().toLowerCase()
+      // 임직원 주소(@ktl.re.kr)는 KTL 임직원 로그인으로만 만들어지게 한다(사번 계정 선점 방지).
+      if (isKtlReservedEmail(email)) {
+        return NextResponse.json(
+          { error: '임직원(@ktl.re.kr) 주소는 직접 가입할 수 없습니다. 임직원(사번)으로 먼저 로그인한 후 초대 링크를 다시 열어주세요.' },
+          { status: 400 }
+        )
+      }
       const existing = await prisma.user.findUnique({ where: { email } })
       if (existing) {
         return NextResponse.json(
@@ -157,7 +166,7 @@ export async function POST(
         sameSite: 'lax',
         secure: shouldUseSecureCookie(),
         path: '/',
-        maxAge: 60 * 60 * 24 * 14,
+        maxAge: SESSION_TTL_SECONDS,
       })
     }
 

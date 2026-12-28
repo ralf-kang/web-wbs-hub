@@ -9,11 +9,13 @@
 - **작업별 통합 드로어**: 스레드 코멘트(`@멘션`, 해결 체크), 레퍼런스 첨부(외부 URL + 파일 업로드), 일정 변경 이력(Audit Log + 변경 사유)
 - **4가지 뷰**: 시트 뷰 · 분할 간트 차트 뷰 · 변경/논의 피드 · 레퍼런스 허브
 - **실시간 동기화 & 권한**: SSE 기반 변경 브로드캐스트, 낙관적 동시성 제어, 관리자 계정 발급 + 초대 링크(`/invite/<token>`)
+- **임직원(KTL 그룹웨어) 로그인**: 로그인 화면 '임직원(사번)' 탭에서 사원번호·그룹웨어 비밀번호 → Google OTP 2단계(`/api/auth/ktl/login` → `/api/auth/ktl/otp`), 첫 로그인 시 계정 자동 생성(`사번@ktl.re.kr`, 프로젝트 권한은 초대로만). 기존 '이메일' 탭 유지(KTL 전용 계정은 이메일 로그인 불가). `KTL_AUTH_AES_KEY`(필수)·`AUTH_SECRET`(32바이트 이상)이 없으면 기동 실패. 로그인 실패 한도(DB 버킷: 계정 30분 3회·하루 10회, IP 10분 30회, 전역 5분 100회, 그룹웨어 연결 실패 30분 10회)와 동시 처리 게이트·CSRF(Origin) 검사를 이메일 로그인에도 같은 숫자로 적용. 운영 해제 절차: [`docs/login-throttle-ops.md`](./docs/login-throttle-ops.md). 근거: 형제 프로젝트 `projects/work-library`(bf38b8d)의 `ktl.ts`·`login-throttle.ts`·`rate-limit.ts`·`login-gate.ts`·`client-ip.ts` 이식(프로토콜·암호화 동일)
 
 ## 로컬 실행 (Docker Compose, 기본 포트 3010)
 ```bash
 cp .env.example .env
-# .env에 AUTH_SECRET 및 ADMIN_PASSWORD 설정
+# .env에 AUTH_SECRET(32바이트 이상)·KTL_AUTH_AES_KEY·ADMIN_PASSWORD 설정 (.env.example 참조)
+# DB 통합 테스트(선택): DATABASE_URL_TEST에 DB 이름에 'test'가 들어간 버리는 DB를 지정하고 npm run test:int (미설정이면 skip, 스키마 강제 초기화)
 docker compose up -d --build
 ```
 - 접속: `http://<server-host>:3010`
